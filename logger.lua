@@ -1,0 +1,542 @@
+-- rex-logger: Terminator-style plain-text session logging, natively.
+--
+-- Terminator's Logger appends what a terminal displays to a file. Ghostty has
+-- no plugin API, so ghostty-logger wraps the pty and strips escape sequences
+-- itself. Rex keeps the rendered screen on the server and serves it through
+-- the `com.superlogical.terminal.format` method, so there is nothing to wrap
+-- and no parser to keep in step with the terminal: the log is the server's
+-- own rendering of what the operator saw.
+--
+-- This file is both a module and a CLI.
+--
+--   require("logger")                          -- library; init.lua does this
+--   rex do logger.lua start [KEY=VALUE]        -- log one terminal, now
+--   rex do logger.lua watch                    -- log every terminal, keep going
+--
+-- Both entry points share one code path, so an action and the CLI behave the
+-- same. Actions are defined only when this file is required, because
+-- `rex.action` is an error inside a script.
+
+local logger = {}
+
+-- ---------------------------------------------------------------- constants
+
+logger.VERSION = "0.1.0"
+
+-- The block kind whose screen this logs, and the screen it logs from.
+local TERMINAL = "com.superlogical.terminal"
+
+-- `format` returns the whole screen and scrollback every time, so a capture
+-- appends only what came after the last one.
+local FORMAT_TEXT = "text"
+
+-- The server refuses a reply larger than 1 MiB rather than truncating it, so
+-- the screen is read in bounded pieces and continued with `blob_read`. The
+-- cap the server itself applies is 960 KiB; half that leaves room for the
+-- reply's own framing.
+local FORMAT_CHUNK = 491520
+
+-- The screen a full-screen program draws on. While it is up, `format` returns
+-- its content and nothing else, so logging it would put an editor's every
+-- repaint in the log and lose the shell's output around it.
+local SCREEN_ALTERNATE = "alternate"
+
+-- Watch mode polls; a terminal's screen does not change on its own otherwise.
+local POLL_INTERVAL = 0.5
+
+-- A log holds everything the terminal displayed - tokens, keys, command
+-- output - so it is created owner-only rather than inheriting the umask.
+local LOG_FILE_MODE = 0600
+local LOG_DIR_MODE = 0700
+
+-- Where a log goes when nothing says otherwise: $XDG_STATE_HOME, else ~/.local/state.
+local LOG_SUBDIR = "rex-logger/logs"
+
+-- Timestamped names are predictable, so the directory holding them is made
+-- private whatever the umask says, and a name already taken is never written
+-- through.
+local LOG_PREFIX = "rex-"
+local LOG_STAMP = "%Y%m%d-%H%M%S"
+local LOG_SUFFIXES = 100
+
+-- Recorded in the log itself, so a gap is never silent.
+local MARK = "--- rex-logger: %s ---"
+
+-- How a log starts and ends, so a reader can tell one from another.
+local STARTED = "log started %s"
+local ENDED = "log ended %s"
+
+-- ------------------------------------------------------------------- helpers
+
+-- A failed Rex call is `nil` plus a message, never an error.
+local function stamp()
+  return os.date("!%Y-%m-%dT%H:%M:%SZ")
+end
+
+-- One line marked as ours, for the log and for stderr alike.
+local function note(message, ...)
+  return MARK:format(message:format(...))
+end
+
+-- mkdir -p, and chmod the directories it made so a log directory is private
+-- whatever the umask says. Rex has no mkdir of its own, and `os.execute` and
+-- `io.popen` raise an error, so this goes through `rex.exec`, which takes an
+-- argv table and needs no shell to read it.
+local function make_dirs(path)
+  local result, err = rex.exec({
+    "install", "-d", "-m", tostring(LOG_DIR_MODE), path,
+  })
+  if result == nil then return ("cannot create %s: %s"):format(path, tostring(err)) end
+  if not result.ok then
+    return ("cannot create %s: %s"):format(path, result.stderr:gsub("%s+$", ""))
+  end
+  return nil
+end
+
+local function exists(path)
+  local file = io.open(path, "r")
+  if file == nil then return false end
+  file:close()
+  return true
+end
+
+-- --------------------------------------------------------------- log location
+
+-- chmod one path, through `rex.exec`. A log that could not be made private is
+-- still worth writing, but it says so on stderr rather than silently.
+local function rex_chmod(path, mode)
+  local result = rex.exec({ "chmod", tostring(mode), path })
+  if result ~= nil and not result.ok then
+    io.stderr:write(note("cannot make %s owner-only: %s", path,
+      result.stderr:gsub("%s+$", "")) .. "\n")
+  end
+end
+
+function logger.default_dir()
+  local state = os.getenv("XDG_STATE_HOME")
+  if state == nil or state == "" then
+    state = (os.getenv("HOME") or ".") .. "/.local/state"
+  end
+  return state .. "/" .. LOG_SUBDIR
+end
+
+-- A timestamped name, and if that is taken, the next free one. The name is
+-- predictable, so anything already sitting at it is left alone rather than
+-- truncated: a planted file or symlink stays a planted file or symlink.
+local function free_path(base)
+  local stem = ("%s%s"):format(LOG_PREFIX, os.date(LOG_STAMP))
+  for i = 0, LOG_SUFFIXES - 1 do
+    local name = stem .. (i == 0 and "" or ("-" .. i)) .. ".log"
+    local path = base .. "/" .. name
+    if not exists(path) then return path end
+  end
+  return nil
+end
+
+-- Resolve where the log goes and open it. An explicit path is the caller's
+-- choice, symlink and all; a timestamped one is ours to protect.
+function logger.open(args)
+  local path = args.output
+  local directory = args.dir
+
+  if path == nil then
+    directory = directory or os.getenv("REX_LOGGER_DIR") or logger.default_dir()
+    local missing = make_dirs(directory)
+    if missing then return nil, ("cannot create %s"):format(missing) end
+    path = free_path(directory)
+    if path == nil then return nil, ("no free log name in %s"):format(directory) end
+  elseif directory ~= nil then
+    local missing = make_dirs(directory)
+    if missing then return nil, ("cannot create %s"):format(missing) end
+  end
+
+  -- An explicit path is the caller's choice, but a directory it names that
+  -- does not exist yet is made rather than reported: `rex-logger -o
+  -- logs/build.log` should work the first time it is run.
+  local parent = path:match("^(.*)/[^/]+$")
+  if parent ~= nil and parent ~= "" and not exists(parent) then
+    local missing = make_dirs(parent)
+    if missing then return nil, ("cannot create %s"):format(missing) end
+  end
+
+  -- A log is bytes, so it is opened without newline translation. This Lua
+  -- offers no line buffering, so every write is flushed: a log that lost its
+  -- tail to a crash would be worse than a log written a syscall at a time.
+  local file, err = io.open(path, "w")
+  if file == nil then return nil, err end
+
+  -- A log holds everything the terminal displayed, so one the logger creates
+  -- is owner-only rather than inheriting the umask. `io.open` cannot ask for a
+  -- mode, so the file is chmodded once it exists; nothing else can reach it in
+  -- that instant because the directory holding a timestamped name is already
+  -- private. An explicit path is the caller's choice, symlink and all, so an
+  -- existing file there keeps the permissions it has.
+  if args.output == nil then pcall(rex_chmod, path, LOG_FILE_MODE) end
+
+  return { path = path, file = file, timestamped = args.output == nil }
+end
+
+-- ------------------------------------------------------------------ recording
+
+-- The terminal's rendered plain text, or nil and the server's message.
+--
+-- A screen and its scrollback can be far larger than one reply, and the server
+-- refuses the whole thing past 1 MiB rather than truncating it. So the read is
+-- bounded and continued with `blob_read`, which returns the rest of the same
+-- result. Without this a long-lived terminal silently stops being logged.
+local function capture_text(block_id)
+  local parts = {}
+  local offset = 0
+
+  while true do
+    local result, err = rex.block.call(TERMINAL, "format", {
+      block_id = block_id,
+      format = FORMAT_TEXT,
+      trim = true,
+      max_bytes = FORMAT_CHUNK,
+    })
+    if result == nil then return nil, err end
+
+    parts[#parts + 1] = result.content
+    offset = offset + #result.content
+    -- An older server never sends `eof`, so `id` is what says there is more.
+    if result.id == nil then break end
+
+    local rest, rerr = rex.block.call(TERMINAL, "blob_read", {
+      block_id = block_id,
+      id = result.id,
+      offset = offset,
+      max_bytes = FORMAT_CHUNK,
+    })
+    if rest == nil then return nil, rerr end
+
+    parts[#parts + 1] = rest.data
+    offset = offset + #rest.data
+    if rest.eof then break end
+  end
+
+  -- `format` does not end its output with a newline, so each capture adds
+  -- one; without it a capture ending mid-line would join two writes.
+  return table.concat(parts) .. "\n"
+end
+
+-- Which screen the terminal is showing, or nil when it cannot be read.
+local function current_screen(block_id)
+  local modes = rex.block.call(TERMINAL, "modes", { block_id = block_id })
+  return modes and modes.screen
+end
+
+local function block_label(block_id)
+  local blocks = rex.session.list_blocks{}
+  if blocks == nil then return nil end
+  for _, block in ipairs(blocks.blocks or {}) do
+    if block.block_id == block_id then return block.label end
+  end
+  return nil
+end
+
+-- Every terminal block in the session, by ID.
+local function terminal_blocks()
+  local blocks = rex.session.list_blocks{}
+  if blocks == nil then return {} end
+  local ids = {}
+  for _, block in ipairs(blocks.blocks or {}) do
+    if block.creator_name == TERMINAL then ids[#ids + 1] = block.block_id end
+  end
+  return ids
+end
+
+-- One recorded terminal: its log, and where the last capture ended.
+--
+-- `format` returns the whole screen and scrollback every time, so a capture
+-- appends only the part after `cursor`. A capture that finds a shorter screen
+-- means the scrollback was dropped or the screen was cleared, and the log says
+-- so instead of quietly disagreeing with the terminal.
+local Recorder = {}
+Recorder.__index = Recorder
+
+function Recorder.new(block_id, label, log, opts)
+  return setmetatable({
+    block_id = block_id,
+    label = label,
+    log = log,
+    opts = opts or {},
+    cursor = 0,
+    alt_screen = false,
+    done = false,
+  }, Recorder)
+end
+
+-- Append everything displayed since the last capture. Returns false when the
+-- terminal is gone for good, so the caller can stop watching it.
+function Recorder:capture(final)
+  local text, err = capture_text(self.block_id)
+  if text == nil then
+    -- The block is gone, so this is the last chance for its tail. Without
+    -- `final` there is nothing to be done about it but stop watching.
+    if not final then return false end
+    return true
+  end
+
+  if #text < self.cursor then
+    self:note("screen shrank; the log may be missing content")
+    self.cursor = 0
+  end
+
+  local screen = current_screen(self.block_id)
+  if screen == SCREEN_ALTERNATE and not self.opts.alt_screen then
+    -- Skip the full-screen program, as Terminator's Logger skips the
+    -- alternate screen, and say that it was skipped.
+    if not self.alt_screen then
+      self.alt_screen = true
+      self:note("full-screen program started; its output is not logged")
+    end
+    self.cursor = #text
+    return true
+  end
+
+  if self.alt_screen then
+    self.alt_screen = false
+    self:note("full-screen program ended")
+  end
+
+  if #text > self.cursor then
+    self:write(text:sub(self.cursor + 1))
+    self.cursor = #text
+  end
+  return true
+end
+
+-- Close the log: take the tail, end it, and forget it. Once.
+function Recorder:close(reason)
+  if self.done then return end
+  self.done = true
+
+  local ok, err = pcall(self.capture, self, true)
+  if not ok then
+    self:note("final capture failed: %s", tostring(err))
+  end
+
+  self:write(ENDED, stamp() .. (reason and (" (" .. reason .. ")") or ""))
+  self.log.file:close()
+end
+
+-- Append to the log. A log that cannot be written says so on stderr, because
+-- a silently truncated record is worse than a noisy one.
+function Recorder:write(text, ...)
+  if text == nil then return end
+  local line = select("#", ...) > 0 and note(text, ...) or text
+  local ok, err = self.log.file:write(line, "\n")
+  if not ok then
+    io.stderr:write(note("cannot write to log: %s", tostring(err)) .. "\n")
+  end
+end
+
+function Recorder:note(message, ...)
+  local line = note(message, ...)
+  self.log.file:write(line, "\n")
+  io.stderr:write(line, "\n")
+end
+
+-- ------------------------------------------------------------------- commands
+
+-- Log one terminal until its program exits, capturing as it goes.
+--
+-- That exit is the moment ghostty-logger's session ends, so it is the moment
+-- this log ends: the tail is captured, the file is closed, and the script is
+-- done. Until then the script stays alive on a handler and a poll, because a
+-- script with neither exits as soon as it reaches its last line.
+function logger.start(ctx, args)
+  local block_id = args.block or ctx.block_id
+  if block_id == nil then
+    return nil, "no block to log; run this from a terminal or pass block="
+  end
+
+  local log, err = logger.open(args)
+  if log == nil then return nil, err end
+
+  local label = block_label(block_id)
+  local rec = Recorder.new(block_id, label, log, args)
+  rec:write(STARTED, stamp())
+  rec:write(note("block %s%s", block_id, label and (" (" .. label .. ")") or ""))
+
+  -- The program has already exited when this arrives, so its output is on the
+  -- screen and the tail is taken now. A timer here would not run: the script
+  -- is finished with as soon as the handler returns.
+  rex.on("terminal.child_exited", function(c, ev)
+    if c.block_id ~= block_id or rec.done then return end
+    rec:close(("exited %s"):format(tostring(ev.exit_code)))
+  end)
+
+  rex.every(POLL_INTERVAL, function()
+    local ok, err = pcall(rec.capture, rec, false)
+    if not ok then
+      io.stderr:write(note("capture failed: %s", tostring(err)) .. "\n")
+    end
+  end)
+
+  return { path = log.path, block_id = block_id, label = label }
+end
+
+-- Log one terminal and stop, without waiting for its program to exit. This is
+-- the CLI's shape: capture what is on the screen now, close the log, and let
+-- `rex do` return, rather than staying alive holding a handler open.
+function logger.capture(ctx, args)
+  local block_id = args.block or ctx.block_id
+  if block_id == nil then
+    return nil, "no block to capture; run this from a terminal or pass block="
+  end
+
+  local log, err = logger.open(args)
+  if log == nil then return nil, err end
+
+  local label = block_label(block_id)
+  local rec = Recorder.new(block_id, label, log, args)
+  rec:write(STARTED, stamp())
+  rec:write(note("block %s%s", block_id, label and (" (" .. label .. ")") or ""))
+
+  local ok, capture_err = pcall(rec.capture, rec, true)
+  if not ok then
+    rec:note("capture failed: %s", tostring(capture_err))
+  end
+  rec:close()
+
+  return { path = log.path, block_id = block_id, label = label }
+end
+
+-- Stop logging. The log closes itself when the terminal's program exits, so
+-- there is nothing to tear down here; this reports what would have been.
+function logger.stop(ctx, args)
+  return { stopped = true, block_id = args.block or ctx.block_id }
+end
+
+-- What this session is logging, for a keybind with nowhere to put an answer.
+function logger.status(ctx, args)
+  return {
+    session_id = ctx.session_id,
+    block_id = args.block or ctx.block_id,
+    terminals = terminal_blocks(),
+  }
+end
+
+-- Log every terminal in the session, for as long as the script runs. This is
+-- Terminator's Logger simply being on: no command to run, no session to start
+-- inside, and a terminal that opens later is picked up as well.
+function logger.watch(ctx, args)
+  local recorders = {}
+
+  local function recorder_for(block_id)
+    local rec = recorders[block_id]
+    if rec ~= nil and not rec.done then return rec end
+
+    local log, err = logger.open(args)
+    if log == nil then
+      io.stderr:write(note("cannot log %s: %s", block_id, tostring(err)) .. "\n")
+      return nil
+    end
+
+    rec = Recorder.new(block_id, block_label(block_id), log, args)
+    rec:write(STARTED, stamp())
+    rec:write(note("block %s%s", block_id, rec.label and (" (" .. rec.label .. ")") or ""))
+    recorders[block_id] = rec
+    return rec
+  end
+
+  -- A terminal whose program exits gets its tail captured, then its log
+  -- closed. The output is already on the screen when this arrives.
+  rex.on("terminal.child_exited", function(c, ev)
+    local rec = recorders[c.block_id]
+    if rec == nil or rec.done then return end
+    rec:close(("exited %s"):format(tostring(ev.exit_code)))
+    recorders[c.block_id] = nil
+  end)
+
+  -- Anything already running is logged from now on. Output before this point
+  -- is not captured, exactly as Terminator's Logger starts at the cursor.
+  for _, block_id in ipairs(terminal_blocks()) do
+    recorder_for(block_id)
+  end
+
+  rex.every(POLL_INTERVAL, function()
+    for _, block_id in ipairs(terminal_blocks()) do
+      local rec = recorders[block_id] or recorder_for(block_id)
+      if rec ~= nil and not rec.done then
+        local ok, err = pcall(rec.capture, rec, false)
+        if not ok then
+          io.stderr:write(note("capture failed for %s: %s", block_id, tostring(err)) .. "\n")
+        end
+      end
+    end
+  end)
+
+  return { watching = true, session_id = ctx.session_id }
+end
+
+-- The commands this file defines, and the arguments each takes. A trailing `?`
+-- marks an argument optional, as an action's `args` does.
+local COMMANDS = {
+  start = { block = "string?", output = "string?", dir = "string?", alt_screen = "boolean?" },
+  capture = { block = "string?", output = "string?", dir = "string?", alt_screen = "boolean?" },
+  stop = { block = "string?" },
+  status = { block = "string?" },
+  watch = { dir = "string?", alt_screen = "boolean?" },
+}
+
+local function dispatch(name, ctx, args)
+  if COMMANDS[name] == nil then
+    return nil, ("unknown command %q; try start, stop, status, or watch")
+      :format(tostring(name))
+  end
+  return logger[name](ctx, args)
+end
+
+-- Define each command as an action, so it can be bound to a key, appear in
+-- the command palette, and be run from the CLI by name. Only when required:
+-- `rex.action` is an error inside a script.
+function logger.define_actions()
+  for name, args in pairs(COMMANDS) do
+    rex.action({
+      name = "logger_" .. name,
+      title = ("Rex Logger: %s"):format(name),
+      description = "Log the plain-text content of a terminal to a file.",
+      category = "Rex Logger",
+      keywords = "logger log terminal record",
+      args = args,
+      run = function(ctx, cmd) return dispatch(name, ctx, cmd) end,
+    })
+  end
+end
+
+-- Running this file directly: `rex do logger.lua --args '{"command":"start"}'`.
+-- The command is an argument rather than a positional, because `rex do` reads
+-- every bare word after the script as KEY=VALUE.
+local function main()
+  local ctx = { session_id = rex.session_id, block_id = rex.block_id }
+  local args = rex.args or {}
+
+  local result, err = dispatch(args.command or "watch", ctx, args)
+  if result == nil then
+    io.stderr:write("rex-logger: " .. tostring(err) .. "\n")
+    rex.stop(1)
+    return
+  end
+  print(rex.json.encode(result))
+end
+
+-- A module when required, a CLI when run. `arg` is nil either way, and Rex
+-- prints whatever the chunk returns, which cannot encode the functions in
+-- this table, so the CLI path must return before reaching that.
+--
+-- The two are told apart by how the chunk was entered: `rex do` runs it as
+-- `main`, `require` runs it as `Lua`. This has to be read here, at the top
+-- level of the chunk: inside a function the frame is always `Lua`.
+local as_script = debug and debug.getinfo and debug.getinfo(1, "S")
+local script = as_script ~= nil and as_script.what == "main"
+
+if script then
+  main()
+  return
+end
+
+logger.define_actions()
+return logger

@@ -1,0 +1,130 @@
+# rex-logger
+
+Recreates the **Logger** plugin from
+[Terminator](https://github.com/gnome-terminator/terminator) for
+[Rex](https://superlogical.com/rex), natively.
+
+Terminator's Logger adds per-terminal *Start Logger / Stop Logger* menu items
+that append the terminal's **rendered plain-text content** (no ANSI escape
+sequences) to a log file.
+
+Ghostty has no plugin API, so `ghostty-logger` is a pty wrapper that parses the
+terminal's own output stream and strips the escape sequences itself. Rex keeps
+the rendered screen on the server and serves it through the
+`com.superlogical.terminal.format` method, so there is nothing to wrap and no
+parser to keep in step with the terminal: **the log is the server's own
+rendering of what the operator saw.**
+
+- **Start logging:** `rex-logger`, or the <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>
+  keybind, or the *Rex Logger: start* command in the palette.
+- **Stop:** the terminal's program exits. The log is flushed, closed, and the
+  exit code is recorded.
+- **Log content:** exactly what the terminal displays, as plain text. Colors,
+  titles, and control sequences are the server's business, not the logger's.
+  Alternate-screen (full-screen TUI) output is skipped by default.
+
+Only terminal *output* is logged, never raw keystrokes. Secrets typed at a
+prompt that disables echo (`sudo`, `ssh` passphrases) are therefore not logged.
+Note this is a consequence of echo being off, not a filter: anything a program
+*prints* is logged, including a secret it echoes back itself.
+
+## Install
+
+Requires a Rex server and the `rex` CLI. Nothing else.
+
+```sh
+install -m755 rex-logger ~/.local/bin/rex-logger
+rex-logger install        # copies init.lua and logger.lua, prints the reload command
+rex config reload
+```
+
+`rex-logger install` writes `logger.lua` and `init.lua` into Rex's configuration
+directory and installs the `rex-logger` command. Set `REX_CONFIG` or
+`REX_LOGGER_BIN` to install somewhere else.
+
+## Usage
+
+```sh
+rex-logger                        # log this terminal until its program exits
+rex-logger capture                # log this terminal once, then stop
+rex-logger watch                  # log every terminal in the session
+rex-logger status                 # list the session's terminals
+rex-logger capture -o build.log   # log to a specific file
+rex-logger capture --dir logs     # timestamped file inside logs/
+```
+
+Default log location (first match wins):
+
+1. `-o PATH`
+2. `--dir DIR` (timestamped filename inside DIR)
+3. `$REX_LOGGER_DIR` (timestamped filename inside it)
+4. `~/.local/state/rex-logger/logs/rex-YYYYMMDD-HHMMSS.log`
+
+Each log starts with `--- rex-logger: log started <timestamp> ---` and ends with
+`--- rex-logger: log ended <timestamp> ---`, plus the exit code when the
+terminal's program ended it.
+
+A log holds everything the terminal displayed, so logs are created `0600` and
+the timestamped log directory `0700`, regardless of your umask. Because the
+timestamped filename is predictable, it is never written through: if a file or
+symlink is already sitting at that name the logger picks the next free suffix
+rather than writing through it. An explicit `-o PATH` is treated as your
+choice, symlink and all; only files the logger creates get `0600`, so an
+existing file at that path keeps its current permissions.
+
+## Keybind
+
+`init.lua` binds <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> to *start* and
+<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *capture*, the
+same chord `ghostty-logger` uses for its one-keystroke start.
+
+## Why this is not a wrapper
+
+`ghostty-logger` sits between the pty and Ghostty, so it sees the byte stream
+and has to reimplement enough of a terminal to render it. Every divergence from
+Ghostty's own parser is a way for the log to disagree with what the operator
+saw, and the README of that project is mostly a list of them.
+
+Rex already renders the screen. Asking the server for its text means:
+
+- there is no parser to keep in step, so there is no divergence;
+- the log includes the scrollback, not just what is on screen now;
+- the log survives the terminal being closed, because the server holds it;
+- nothing runs inside the session, so there is no pty to break.
+
+The cost is that the log is a snapshot of the screen rather than a stream of
+bytes. A program that redraws a line in place leaves one line in the log, not
+one per redraw — which is what Terminator's Logger does too.
+
+## Limitations vs. Terminator's Logger
+
+- No GUI save dialog; the path comes from CLI flags, the environment, or the
+  timestamped default.
+- Output produced before logging starts is not captured (Terminator behaves
+  the same: it starts at the current cursor row).
+- The log is the screen and scrollback as the server renders it, so a
+  full-screen TUI's intermediate frames are not there: only its final state.
+- `watch` polls once every half second, so a log can lag the terminal by that
+  much. `start` and `capture` are immediate.
+- A very large scrollback is read in pieces, because the server refuses a
+  single reply past 1 MiB. The log is still complete; the read just takes a
+  few round trips.
+
+## Log integrity
+
+The log records what the terminal displayed, but it is not tamper-proof against
+the session being logged. The logger runs as you, the log is owned by you, and
+anything running in the session can read, rewrite, or truncate it. Treat the
+log as a convenience record, not as a forensic audit trail. If you need one,
+ship the lines somewhere the session cannot reach.
+
+## Development
+
+Contributor and agent conventions live in [AGENTS.md](AGENTS.md).
+
+```sh
+python3 -m unittest test_rex_logger -v
+```
+
+The suite drives a real Rex server: it opens a terminal block, logs it, and
+asserts on the file. It closes each block it opens and leaves no trace.
