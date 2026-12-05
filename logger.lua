@@ -62,7 +62,6 @@ local LOG_SUFFIXES = 100
 -- Recorded in the log itself, so a gap is never silent.
 local MARK = "--- rex-logger: %s ---"
 
-
 -- The keys the logger binds when it is required. They are bound only when no
 -- other binding already holds the chord; `bind_keys` reports the skipped ones.
 local KEYBINDS = {
@@ -98,9 +97,8 @@ end
 -- `io.popen` raise an error, so this goes through `rex.exec`, which takes an
 -- argv table and needs no shell to read it.
 local function make_dirs(path)
-  local result, err = rex.exec({
-    "install", "-d", "-m", tostring(LOG_DIR_MODE), path,
-  })
+  local argv = { "install", "-d", "-m", tostring(LOG_DIR_MODE), path }
+  local result, err = rex.exec(argv)
   if result == nil then return ("cannot create %s: %s"):format(path, tostring(err)) end
   if not result.ok then
     return ("cannot create %s: %s"):format(path, result.stderr:gsub("%s+$", ""))
@@ -122,8 +120,9 @@ end
 local function rex_chmod(path, mode)
   local result = rex.exec({ "chmod", tostring(mode), path })
   if result ~= nil and not result.ok then
-    io.stderr:write(note("cannot make %s owner-only: %s", path,
-      result.stderr:gsub("%s+$", "")) .. "\n")
+    io.stderr:write(
+      note("cannot make %s owner-only: %s", path, result.stderr:gsub("%s+$", "")) .. "\n"
+    )
   end
 end
 
@@ -135,8 +134,8 @@ local STOP = ".stop"
 
 -- The sidecar a log's recording leaves next to it.
 local function sidecar(path, suffix)
-  return (path:match("^(.*)/[^/]+$") or ".") .. "/"
-    .. (path:match("/([^/]+)$") or path) .. suffix
+  local dir, name = path:match("^(.*)/[^/]+$"), path:match("/([^/]+)$")
+  return (dir or ".") .. "/" .. (name or path) .. suffix
 end
 
 -- Announce that PATH is being recorded for BLOCK, so `stop` can find it.
@@ -162,8 +161,20 @@ end
 local function recording_for(block_id, dirs)
   if block_id == nil then return nil end
   for _, dir in ipairs(dirs) do
-    local found = rex.exec({ "find", dir, "-maxdepth", "1",
-      "-name", "*" .. RECORDING, "-exec", "grep", "-lF", block_id, "{}", ";" })
+    local found = rex.exec({
+      "find",
+      dir,
+      "-maxdepth",
+      "1",
+      "-name",
+      "*" .. RECORDING,
+      "-exec",
+      "grep",
+      "-lF",
+      block_id,
+      "{}",
+      ";",
+    })
     if found ~= nil and found.ok then
       -- The marker's own path, with the suffix taken back off.
       local marker = found.stdout:match("^[^\n]+")
@@ -203,9 +214,7 @@ local function log_dirs(args)
     local parent = args.output:match("^(.*)/[^/]+$")
     if parent ~= nil and parent ~= "" then dirs[#dirs + 1] = parent end
   end
-  dirs[#dirs + 1] = args.dir
-    or os.getenv("REX_LOGGER_DIR")
-    or logger.default_dir()
+  dirs[#dirs + 1] = args.dir or os.getenv("REX_LOGGER_DIR") or logger.default_dir()
   return dirs
 end
 
@@ -313,7 +322,7 @@ local function last_reason(block_id)
 end
 
 local function block_label(block_id)
-  local blocks = rex.session.list_blocks{}
+  local blocks = rex.session.list_blocks({})
   if blocks == nil then return nil end
   for _, block in ipairs(blocks.blocks or {}) do
     if block.block_id == block_id then return block.label end
@@ -323,7 +332,7 @@ end
 
 -- Every terminal block in the session, by ID.
 local function terminal_blocks()
-  local blocks = rex.session.list_blocks{}
+  local blocks = rex.session.list_blocks({})
   if blocks == nil then return {} end
   local ids = {}
   for _, block in ipairs(blocks.blocks or {}) do
@@ -413,8 +422,10 @@ function Recorder:capture(final)
     -- started, so anything the screen no longer holds is gone for good; say so
     -- rather than end as though the record were complete.
     if self.primary ~= nil and not holds(self.primary, text) then
-      self:note("the screen no longer holds what it did before the "
-                .. "full-screen program; earlier output is missing")
+      self:note(
+        "the screen no longer holds what it did before the "
+          .. "full-screen program; earlier output is missing"
+      )
     end
   end
 
@@ -588,8 +599,8 @@ function logger.stop(ctx, args)
   local block_id = args.block or ctx.block_id
   local path = recording_for(block_id, log_dirs(args))
   if path == nil then
-    return nil, ("nothing is logging %s; start it first")
-      :format(tostring(block_id or "this terminal"))
+    local who = tostring(block_id or "this terminal")
+    return nil, ("nothing is logging %s; start it first"):format(who)
   end
 
   local marker = io.open(sidecar(path, STOP), "w")
@@ -616,8 +627,8 @@ function logger.watch(ctx, args)
   -- which every terminal would then open with "w" and truncate the logs of the
   -- ones before it. `--dir` is what says where a session's logs go.
   if args.output ~= nil then
-    return nil, ("watch logs each terminal to its own file; "
-      .. "use --dir, not -o %s"):format(args.output)
+    return nil,
+      "watch logs each terminal to its own file; use --dir, not -o " .. tostring(args.output)
   end
 
   local recorders = {}
@@ -671,8 +682,7 @@ function logger.watch(ctx, args)
         else
           local ok, err = pcall(rec.capture, rec, false)
           if not ok then
-            io.stderr:write(note("capture failed for %s: %s", block_id,
-              tostring(err)) .. "\n")
+            io.stderr:write(note("capture failed for %s: %s", block_id, tostring(err)) .. "\n")
           end
         end
       end
@@ -708,8 +718,7 @@ local COMMANDS = {
 
 local function dispatch(name, ctx, args)
   if COMMANDS[name] == nil then
-    return nil, ("unknown command %q; try start, stop, status, or watch")
-      :format(tostring(name))
+    return nil, ("unknown command %q; try start, stop, status, or watch"):format(tostring(name))
   end
   return logger[name](ctx, args)
 end

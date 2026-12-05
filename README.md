@@ -148,7 +148,12 @@ Contributor and agent conventions live in [AGENTS.md](AGENTS.md).
 
 ```sh
 python3 -m unittest test_rex_logger -v
+stylua --check .        # formatting; `stylua .` to apply
 ```
 
 The suite drives a real Rex server: it opens a terminal block, logs it, and
 asserts on the file. It closes each block it opens and leaves no trace.
+
+`stylua.toml` pins the formatting rules — two-space indents, one-line guards
+kept on one line, Lua 5.1 syntax — because stylua's own defaults want tabs and
+expand every guard into three lines.

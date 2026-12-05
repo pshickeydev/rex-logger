@@ -35,10 +35,17 @@ rex config reload
 
 # Check the configuration file without loading it
 rex config check ./init.lua
+
+# Check formatting without changing anything
+stylua --check .
+
+# Format in place
+stylua .
 ```
 
-No build step, no dependencies beyond Rex itself. Do not add a packaging or
-dependency toolchain without being asked.
+No build step, and nothing to install beyond Rex itself; `stylua` is the one
+developer tool, and only for formatting. Do not add a packaging or dependency
+toolchain without being asked.
 
 ## Project structure
 
@@ -46,6 +53,7 @@ dependency toolchain without being asked.
 logger.lua          The module and the CLI (see layers below)
 init.lua            Rex configuration: requires logger.lua, which binds the keys
 rex-logger          Shell front end; also `rex-logger install`
+stylua.toml         Formatting rules (see Code style below)
 test_rex_logger.py  unittest suite, stdlib only, drives a real Rex server
 README.md           User-facing docs (keep in sync, see Docs below)
 ```
@@ -121,7 +129,31 @@ Lua-specific patterns, from the [lua-users wiki](http://lua-users.org/wiki/):
   second value wherever the result matters.
 
 Checklist before finishing Lua work: helpers declared before use? errors
-checked rather than assumed? anything exported actually needed outside?
+checked rather than assumed? anything exported actually needed outside? `stylua
+--check .` clean?
+
+### Formatting
+
+`stylua.toml` pins the style this project uses; run `stylua --check .` before
+finishing and `stylua .` to apply it. Both read that file, so there are no
+command-line flags to remember.
+
+The settings are deliberate departures from stylua's defaults, and
+`stylua.toml` says so beside each one:
+
+- `indent_type = "Spaces"`, `indent_width = 2`. The default is tabs.
+- `collapse_simple_statement = "Input"`. The default expands every one-line
+  `if x then return end` into three lines, undoing the early return above.
+  `Input` keeps a guard on one line and collapses a multi-line `if` whose body
+  is a single statement.
+- `call_parentheses = "Always"`. `None` also strips the parentheses from string
+  literals, turning `os.date("...")` into `os.date "..."`.
+- `syntax = "Lua51"`, so stylua does not apply 5.2+ rules to this file.
+
+One setting has no default that matches this code: stylua expands a table
+constructor to one element per line, so a short `argv` table becomes a dozen
+lines. Where that hurts, name the table and pass it (`local argv = { ... }`,
+then `rex.exec(argv)`) rather than leaving the file unformatted.
 
 ## Testing
 

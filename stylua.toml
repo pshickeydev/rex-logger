@@ -1,0 +1,25 @@
+# Style for this repository, not stylua's defaults. The defaults want tabs and
+# expand every one-line `if x then return end` into three lines, which is the
+# opposite of what AGENTS.md asks for: two spaces, and early returns.
+#
+# Run `stylua .` to format, `stylua --check .` to check. Both read this file;
+# there is no command-line flag needed.
+
+indent_type = "Spaces"
+indent_width = 2
+line_endings = "Unix"
+quote_style = "AutoPreferDouble"
+column_width = 100
+
+# A one-line guard stays on one line. `Input` keeps whatever is already there
+# and collapses a multi-line `if` whose body is a single statement.
+collapse_simple_statement = "Input"
+
+# `rex.session.list_blocks{}` is a call with a table argument, so it keeps its
+# braces and gains the parentheses. `None` would also strip them from string
+# literals, turning `os.date("...")` into `os.date "..."`.
+call_parentheses = "Always"
+
+# `syntax = "Lua51"` keeps stylua from applying 5.2+ rules to this file. Rex
+# runs 5.1: no `goto`, no integer division.
+syntax = "Lua51"
