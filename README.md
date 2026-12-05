@@ -17,8 +17,9 @@ rendering of what the operator saw.**
 
 - **Start logging:** `rex-logger`, or the <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>
   keybind, or the *Rex Logger: start* command in the palette.
-- **Stop:** the terminal's program exits. The log is flushed, closed, and the
-  exit code is recorded.
+- **Stop:** the terminal's program exits, or *Stop* — `rex-logger stop`, or the
+  *Rex Logger: stop* command. Either way the log is flushed, closed, and the
+  exit code is recorded when there is one.
 - **Log content:** exactly what the terminal displays, as plain text. Colors,
   titles, and control sequences are the server's business, not the logger's.
   Alternate-screen (full-screen TUI) output is skipped by default.
@@ -46,12 +47,18 @@ directory and installs the `rex-logger` command. Set `REX_CONFIG` or
 
 ```sh
 rex-logger                        # log this terminal until its program exits
+rex-logger stop                   # close the log this terminal is being written to
 rex-logger capture                # log this terminal once, then stop
 rex-logger watch                  # log every terminal in the session
 rex-logger status                 # list the session's terminals
 rex-logger capture -o build.log   # log to a specific file
 rex-logger capture --dir logs     # timestamped file inside logs/
+rex-logger capture --alt-screen   # log full-screen TUI output too
 ```
+
+`--alt-screen` is the one flag `watch` cannot take: it logs each terminal to its
+own file, and one path for all of them would have each new terminal truncate the
+logs of the ones before it. Use `--dir` there.
 
 Default log location (first match wins):
 
@@ -74,8 +81,9 @@ existing file at that path keeps its current permissions.
 
 ## Keybind
 
-`init.lua` binds <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> to *start* and
-<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *capture*, the
+`init.lua` binds <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> to *start*,
+<kbd>Cmd</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *stop*, and
+<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *capture* — the
 same chord `ghostty-logger` uses for its one-keystroke start.
 
 ## Why this is not a wrapper
@@ -92,9 +100,9 @@ Rex already renders the screen. Asking the server for its text means:
 - the log survives the terminal being closed, because the server holds it;
 - nothing runs inside the session, so there is no pty to break.
 
-The cost is that the log is a snapshot of the screen rather than a stream of
-bytes. A program that redraws a line in place leaves one line in the log, not
-one per redraw — which is what Terminator's Logger does too.
+The cost is that the log is the screen rather than a stream of bytes, so it holds
+what the terminal shows, not every frame it showed. Terminator's Logger has the
+same property: it reads the terminal, not the wire.
 
 ## Limitations vs. Terminator's Logger
 
@@ -102,8 +110,14 @@ one per redraw — which is what Terminator's Logger does too.
   timestamped default.
 - Output produced before logging starts is not captured (Terminator behaves
   the same: it starts at the current cursor row).
-- The log is the screen and scrollback as the server renders it, so a
-  full-screen TUI's intermediate frames are not there: only its final state.
+- The log is the screen and scrollback as the server renders it. A program that
+  redraws a line in place — a clock, a progress bar, a spinner — leaves only its
+  current frame: the frames before it are gone from the screen and from the
+  scrollback alike, so no logger reading the screen can recover them.
+- A full-screen program that clears the screen on its way in destroys what the
+  primary screen held. Its own output is skipped either way; when the primary
+  screen does not come back, the log says the earlier output is missing rather
+  than ending as though the record were complete.
 - `watch` polls once every half second, so a log can lag the terminal by that
   much. `start` and `capture` are immediate.
 - A very large scrollback is read in pieces, because the server refuses a

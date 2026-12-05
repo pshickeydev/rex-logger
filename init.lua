@@ -9,7 +9,7 @@
 --
 --   logger_start    log the focused terminal until its program exits
 --   logger_capture  log the focused terminal once, then stop
---   logger_stop     report what the session is logging
+--   logger_stop     stop logging the terminal, and close its log
 --   logger_status   list the session's terminals
 --   logger_watch    log every terminal in the session, and keep going
 --
@@ -32,6 +32,11 @@ rex.bind("cmd+shift+l", "logger_start")
 -- Log the focused terminal once and stop: the shape of `rex capture`, written
 -- to a file instead of to stdout.
 rex.bind("cmd+shift+alt+l", "logger_capture")
+
+-- Stop logging the focused terminal, the other half of Terminator's Logger's
+-- Start/Stop pair. Bound to the same chord with Shift dropped, so stopping is
+-- the same reach as starting.
+rex.bind("cmd+alt+l", "logger_stop")
 
 -- Log every terminal in the session. No key: this one is started deliberately,
 -- from the command palette or `rex do logger_watch`.

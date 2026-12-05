@@ -27,7 +27,7 @@ logger.VERSION = "0.1.0"
 local TERMINAL = "com.superlogical.terminal"
 
 -- `format` returns the whole screen and scrollback every time, so a capture
--- appends only what came after the last one.
+-- appends only the lines the log does not hold yet.
 local FORMAT_TEXT = "text"
 
 -- The server refuses a reply larger than 1 MiB rather than truncating it, so
@@ -65,6 +65,12 @@ local MARK = "--- rex-logger: %s ---"
 -- How a log starts and ends, so a reader can tell one from another.
 local STARTED = "log started %s"
 local ENDED = "log ended %s"
+
+-- Why a log ended when the terminal's program did not. `stop` and a closed
+-- terminal both end one; the reason goes in the end marker so a reader can tell
+-- them apart.
+local STOPPED = "stopped"
+local TERMINAL_CLOSED = "terminal closed"
 
 -- ------------------------------------------------------------------- helpers
 
@@ -112,6 +118,52 @@ local function rex_chmod(path, mode)
   end
 end
 
+-- A recording announces itself beside its own log, so another script can find
+-- and stop it: the recording runs in its own process, and the log's directory
+-- is the one thing both the recorder and `stop` can agree on.
+local RECORDING = ".recording"
+local STOP = ".stop"
+
+-- The sidecar a log's recording leaves next to it.
+local function sidecar(path, suffix)
+  return (path:match("^(.*)/[^/]+$") or ".") .. "/"
+    .. (path:match("/([^/]+)$") or path) .. suffix
+end
+
+-- Announce that PATH is being recorded for BLOCK, so `stop` can find it.
+local function mark_recording(path, block_id)
+  local marker = io.open(sidecar(path, RECORDING), "w")
+  if marker == nil then return end
+  marker:write(block_id or "", "\n")
+  marker:close()
+end
+
+-- Withdraw the announcement, once the log is closed.
+local function unmark_recording(path)
+  os.remove(sidecar(path, RECORDING))
+  os.remove(sidecar(path, STOP))
+end
+
+-- The log being recorded for BLOCK, or nil when nothing is recording it.
+--
+-- Every recording in the log directories is searched, because `stop` is given a
+-- block and the directory its recording chose is the one thing it cannot be
+-- told. `find` answers the listing: this Lua has no directory API, and going
+-- through `rex.exec` keeps it out of a shell.
+local function recording_for(block_id, dirs)
+  if block_id == nil then return nil end
+  for _, dir in ipairs(dirs) do
+    local found = rex.exec({ "find", dir, "-maxdepth", "1",
+      "-name", "*" .. RECORDING, "-exec", "grep", "-lF", block_id, "{}", ";" })
+    if found ~= nil and found.ok then
+      -- The marker's own path, with the suffix taken back off.
+      local marker = found.stdout:match("^[^\n]+")
+      if marker ~= nil then return marker:sub(1, -#RECORDING - 1) end
+    end
+  end
+  return nil
+end
+
 function logger.default_dir()
   local state = os.getenv("XDG_STATE_HOME")
   if state == nil or state == "" then
@@ -131,6 +183,21 @@ local function free_path(base)
     if not exists(path) then return path end
   end
   return nil
+end
+
+-- The directories a log could have landed in, in the order `logger.open` would
+-- have tried them. `stop` searches these, because the recording chose its own
+-- directory and a block ID says nothing about which one that was.
+local function log_dirs(args)
+  local dirs = {}
+  if args.output ~= nil then
+    local parent = args.output:match("^(.*)/[^/]+$")
+    if parent ~= nil and parent ~= "" then dirs[#dirs + 1] = parent end
+  end
+  dirs[#dirs + 1] = args.dir
+    or os.getenv("REX_LOGGER_DIR")
+    or logger.default_dir()
+  return dirs
 end
 
 -- Resolve where the log goes and open it. An explicit path is the caller's
@@ -226,6 +293,16 @@ local function current_screen(block_id)
   return modes and modes.screen
 end
 
+-- Why the terminal's program ended, or nil while it is still running or when
+-- the terminal was closed instead. `process` outlives the block by enough to
+-- be asked after `format` has stopped answering.
+local function last_reason(block_id)
+  local process = rex.block.call(TERMINAL, "process", { block_id = block_id })
+  local exit = process and process.last_exit
+  if exit == nil then return nil end
+  return ("exited %s"):format(tostring(exit.exit_code))
+end
+
 local function block_label(block_id)
   local blocks = rex.session.list_blocks{}
   if blocks == nil then return nil end
@@ -246,12 +323,37 @@ local function terminal_blocks()
   return ids
 end
 
--- One recorded terminal: its log, and where the last capture ended.
+-- The lines of TEXT, without the empty one a trailing newline implies.
+local function split_lines(text)
+  local lines = {}
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    lines[#lines + 1] = line
+  end
+  if lines[#lines] == "" then lines[#lines] = nil end
+  return lines
+end
+
+-- Whether every line of HELD is still in TEXT, in order, from the top.
 --
--- `format` returns the whole screen and scrollback every time, so a capture
--- appends only the part after `cursor`. A capture that finds a shorter screen
--- means the scrollback was dropped or the screen was cleared, and the log says
--- so instead of quietly disagreeing with the terminal.
+-- A restored screen has grown since it was held, so HELD is a prefix of it with
+-- more after; a cleared one has lost its lines outright.
+local function holds(held, text)
+  local held_lines = split_lines(held)
+  local now = split_lines(text)
+  for i, line in ipairs(held_lines) do
+    if now[i] ~= line then return false end
+  end
+  return true
+end
+
+-- One recorded terminal: its log, and what it has already written.
+--
+-- `format` returns the whole screen and scrollback every time. The log appends
+-- what the screen holds that it has not written yet, which is why it compares
+-- against the last capture rather than a byte cursor into a stream: a screen
+-- does not only grow. A program that redraws a line in place keeps the length
+-- the same, `clear` makes it shorter, and a full-screen program replaces it
+-- outright. Diffing bytes misses all three.
 local Recorder = {}
 Recorder.__index = Recorder
 
@@ -261,7 +363,10 @@ function Recorder.new(block_id, label, log, opts)
     label = label,
     log = log,
     opts = opts or {},
-    cursor = 0,
+    seen = "",
+    -- The primary screen as it was before a full-screen program replaced it,
+    -- so its loss can be reported when the program ends.
+    primary = nil,
     alt_screen = false,
     done = false,
   }, Recorder)
@@ -278,33 +383,58 @@ function Recorder:capture(final)
     return true
   end
 
-  if #text < self.cursor then
-    self:note("screen shrank; the log may be missing content")
-    self.cursor = 0
-  end
-
   local screen = current_screen(self.block_id)
   if screen == SCREEN_ALTERNATE and not self.opts.alt_screen then
     -- Skip the full-screen program, as Terminator's Logger skips the
-    -- alternate screen, and say that it was skipped.
+    -- alternate screen, and say that it was skipped. Its content replaces the
+    -- primary screen's, so `seen` is left alone: the shell's output is still
+    -- owed to the log, and comes back when the program ends.
     if not self.alt_screen then
       self.alt_screen = true
       self:note("full-screen program started; its output is not logged")
     end
-    self.cursor = #text
     return true
   end
 
   if self.alt_screen then
     self.alt_screen = false
     self:note("full-screen program ended")
+    -- The program may have cleared the screen on its way out, destroying what
+    -- the primary screen held. The log has what it wrote before the program
+    -- started, so anything the screen no longer holds is gone for good; say so
+    -- rather than end as though the record were complete.
+    if self.primary ~= nil and not holds(self.primary, text) then
+      self:note("the screen no longer holds what it did before the "
+                .. "full-screen program; earlier output is missing")
+    end
   end
 
-  if #text > self.cursor then
-    self:write(text:sub(self.cursor + 1))
-    self.cursor = #text
-  end
+  -- While the program is up the screen is its own, so `seen` keeps holding the
+  -- primary screen and the program's output is skipped without losing the
+  -- shell's. Once it ends the primary screen is back and is diffed as usual.
+  self.primary = text
+  self:append_new(text)
   return true
+end
+
+-- Write the lines the log does not hold yet.
+--
+-- Lines, not bytes. A screen is a rendering, not a stream: a program that
+-- prints appends, one that redraws a clock replaces a line, and `clear` removes
+-- the lot. So the log keeps the screen it last saw and writes only what differs:
+-- a line appended below, a line redrawn in place, or everything after a clear.
+--
+-- Only the lines that differ are written. A prefix diff would rewrite every line
+-- after the first change, so a screen with one line still moving — a status bar
+-- above output, a clock above a prompt — would repeat that output once per poll
+-- for as long as the terminal ran.
+function Recorder:append_new(text)
+  local lines = split_lines(text)
+  local seen = split_lines(self.seen)
+  for i = 1, #lines do
+    if lines[i] ~= seen[i] then self:write(lines[i]) end
+  end
+  self.seen = text
 end
 
 -- Close the log: take the tail, end it, and forget it. Once.
@@ -319,6 +449,12 @@ function Recorder:close(reason)
 
   self:write(ENDED, stamp() .. (reason and (" (" .. reason .. ")") or ""))
   self.log.file:close()
+  unmark_recording(self.log.path)
+end
+
+-- Whether `stop` asked for this log to be closed.
+function Recorder:stop_requested()
+  return exists(sidecar(self.log.path, STOP))
 end
 
 -- Append to the log. A log that cannot be written says so on stderr, because
@@ -368,10 +504,40 @@ function logger.start(ctx, args)
     rec:close(("exited %s"):format(tostring(ev.exit_code)))
   end)
 
-  rex.every(POLL_INTERVAL, function()
-    local ok, err = pcall(rec.capture, rec, false)
+  mark_recording(log.path, block_id)
+
+  -- How long to wait for the exit event before concluding the terminal was
+  -- closed instead. It is what knows the exit code, and it is due within a poll.
+  local EXIT_GRACE = 3
+  local gone_at
+
+  -- `timer` is declared before the closure, not by it: inside its own
+  -- initializer the name is not in scope yet, so a self-referencing guard would
+  -- read nil and never cancel.
+  local timer
+  timer = rex.every(POLL_INTERVAL, function()
+    -- `stop` runs in another script, so it closes the log through a file the
+    -- poll can see. Without this the log stays open until the program exits.
+    if rec.done then return timer:cancel() end
+    if rec:stop_requested() then
+      rec:close(STOPPED)
+      return timer:cancel()
+    end
+
+    local ok, gone = pcall(rec.capture, rec, false)
     if not ok then
-      io.stderr:write(note("capture failed: %s", tostring(err)) .. "\n")
+      io.stderr:write(note("capture failed: %s", tostring(gone)) .. "\n")
+    elseif gone == false then
+      -- The terminal is gone, which is both a program exiting and a terminal
+      -- closed under the logger. The exit event is the one that knows the code,
+      -- and `process` still reports it after the block has gone, so ask that
+      -- before settling for the vaguer reason.
+      gone_at = gone_at or os.time()
+      local reason = last_reason(block_id)
+      if reason ~= nil or os.time() - gone_at >= EXIT_GRACE then
+        rec:close(reason or TERMINAL_CLOSED)
+        timer:cancel()
+      end
     end
   end)
 
@@ -404,10 +570,24 @@ function logger.capture(ctx, args)
   return { path = log.path, block_id = block_id, label = label }
 end
 
--- Stop logging. The log closes itself when the terminal's program exits, so
--- there is nothing to tear down here; this reports what would have been.
+-- Stop logging a terminal, the way Terminator's Logger's Stop Logger does.
+--
+-- The recording lives in another script, so this cannot close its file from
+-- here. It leaves a stop file beside the log the recording announced, and that
+-- recording takes its tail and closes on its next capture.
 function logger.stop(ctx, args)
-  return { stopped = true, block_id = args.block or ctx.block_id }
+  local block_id = args.block or ctx.block_id
+  local path = recording_for(block_id, log_dirs(args))
+  if path == nil then
+    return nil, ("nothing is logging %s; start it first")
+      :format(tostring(block_id or "this terminal"))
+  end
+
+  local marker = io.open(sidecar(path, STOP), "w")
+  if marker == nil then return nil, ("cannot signal a stop to %s"):format(path) end
+  marker:write(block_id or "", "\n")
+  marker:close()
+  return { stopped = true, block_id = block_id, path = path }
 end
 
 -- What this session is logging, for a keybind with nowhere to put an answer.
@@ -423,8 +603,15 @@ end
 -- Terminator's Logger simply being on: no command to run, no session to start
 -- inside, and a terminal that opens later is picked up as well.
 function logger.watch(ctx, args)
-  local recorders = {}
+  -- Refused up front, before anything is opened: an explicit -o names one file,
+  -- which every terminal would then open with "w" and truncate the logs of the
+  -- ones before it. `--dir` is what says where a session's logs go.
+  if args.output ~= nil then
+    return nil, ("watch logs each terminal to its own file; "
+      .. "use --dir, not -o %s"):format(args.output)
+  end
 
+  local recorders = {}
   local function recorder_for(block_id)
     local rec = recorders[block_id]
     if rec ~= nil and not rec.done then return rec end
@@ -439,6 +626,7 @@ function logger.watch(ctx, args)
     rec:write(STARTED, stamp())
     rec:write(note("block %s%s", block_id, rec.label and (" (" .. rec.label .. ")") or ""))
     recorders[block_id] = rec
+    mark_recording(log.path, block_id)
     return rec
   end
 
@@ -457,16 +645,43 @@ function logger.watch(ctx, args)
     recorder_for(block_id)
   end
 
-  rex.every(POLL_INTERVAL, function()
+  -- A terminal that is closed leaves `terminal_blocks` at once, so a poll that
+  -- only walked the live ones would never revisit its recorder and would leave
+  -- its log open for good. The recorders are kept, and the ones whose terminal
+  -- has gone are closed here.
+  local timer
+  timer = rex.every(POLL_INTERVAL, function()
+    local live = {}
     for _, block_id in ipairs(terminal_blocks()) do
+      live[block_id] = true
       local rec = recorders[block_id] or recorder_for(block_id)
       if rec ~= nil and not rec.done then
-        local ok, err = pcall(rec.capture, rec, false)
-        if not ok then
-          io.stderr:write(note("capture failed for %s: %s", block_id, tostring(err)) .. "\n")
+        if rec:stop_requested() then
+          rec:close(STOPPED)
+          recorders[block_id] = nil
+        else
+          local ok, err = pcall(rec.capture, rec, false)
+          if not ok then
+            io.stderr:write(note("capture failed for %s: %s", block_id,
+              tostring(err)) .. "\n")
+          end
         end
       end
     end
+
+    -- Collected first: closing a recorder withdraws its marker, and mutating the
+    -- table while walking it is not defined.
+    local gone = {}
+    for block_id, rec in pairs(recorders) do
+      if not rec.done and not live[block_id] then
+        gone[#gone + 1] = { rec, block_id }
+      end
+    end
+    for _, pair in ipairs(gone) do
+      pair[1]:close(TERMINAL_CLOSED)
+      recorders[pair[2]] = nil
+    end
+    if next(recorders) == nil then return timer:cancel() end
   end)
 
   return { watching = true, session_id = ctx.session_id }
@@ -477,7 +692,7 @@ end
 local COMMANDS = {
   start = { block = "string?", output = "string?", dir = "string?", alt_screen = "boolean?" },
   capture = { block = "string?", output = "string?", dir = "string?", alt_screen = "boolean?" },
-  stop = { block = "string?" },
+  stop = { block = "string?", dir = "string?", output = "string?" },
   status = { block = "string?" },
   watch = { dir = "string?", alt_screen = "boolean?" },
 }

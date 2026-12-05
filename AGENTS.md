@@ -81,6 +81,12 @@ a Rex upgrade, because these are the load-bearing facts:
 | `io.popen` and `os.execute` raise an error | `rex.exec` is the only way to run a command |
 | `package.path` starts empty | `init.lua` adds its own directory before `require` |
 | `arg` is nil in both a script and a module | The two are told apart with `debug.getinfo` |
+| A redrawn line leaves only its current frame: the screen holds one occurrence and no scrollback of the earlier ones | No logger can recover a frame the server no longer renders |
+| A full-screen program that does **not** clear the screen restores the primary screen on the way out; one that does destroys it | The primary screen is retained across the program, and the loss reported when it does not come back |
+| `com.superlogical.terminal.process` reports `last_exit`, without streaming events | A test can wait for a program to end |
+| `rex.on` returns nothing, so a handler cannot be removed; `rex.every` returns a timer with `:cancel()` and `:active()` | `stop` works through a file, not a handle |
+| Events reach every script in the session, not only the one that raised them | `stop` cannot reach a recording in another process |
+| This is Lua 5.1: no `string.rfind`, no `goto` | Diff and loop shapes have to work without them |
 
 ## Code style
 

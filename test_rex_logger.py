@@ -10,8 +10,10 @@ Every test creates its own block and closes it afterwards, so the suite leaves
 no trace in the session it runs against.
 """
 
+import datetime
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -107,6 +109,56 @@ def capture(block_id, args=None, timeout=60):
     payload = dict(args or {})
     payload["block"] = block_id
     return run_command("capture", payload, timeout)
+
+
+def start_process(block_id, args=None, timeout=60):
+    """Run `start` on BLOCK_ID in the background; return (Popen, log directory).
+
+    `start` stays alive on a handler for as long as the terminal runs, so its
+    log is read while the program is still going. The caller terminates the
+    process and closes its block.
+    """
+    tmp = tempfile.mkdtemp(prefix="rex-logger-start-")
+    payload = dict(args or {})
+    payload["command"] = "start"
+    payload["block"] = block_id
+    payload["dir"] = tmp
+    proc = subprocess.Popen(
+        ["rex", "do", SCRIPT, "--args", json.dumps(payload)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return proc, tmp
+
+
+def newest_log(directory, timeout=20):
+    """The one log in DIRECTORY, once it exists; fail the test if none appears."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        logs = sorted(f for f in os.listdir(directory) if f.endswith(".log"))
+        if logs:
+            return os.path.join(directory, logs[0])
+        time.sleep(0.2)
+    raise AssertionError(f"no log appeared in {directory}")
+
+
+def wait_for(predicate, timeout=20, interval=0.2):
+    """Wait for PREDICTABLE to hold; return whether it ever did."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
+def screen(block_id):
+    """What BLOCK_ID's terminal is showing right now, as plain text."""
+    out = run_lua(f'''
+    local r = rex.block.call("com.superlogical.terminal", "format",
+      {{ block_id = "{block_id}", format = "text", trim = true }})
+    io.write(r and r.content or "")
+    ''')
+    return out
 
 
 def read(path):
@@ -238,6 +290,288 @@ class StartTest(unittest.TestCase):
                 close_block(block)
 
 
+class StartContentTest(unittest.TestCase):
+    """`start` records what the terminal displays, as it displays it.
+
+    Terminator's Logger appends the terminal's rendered output as the session
+    goes on, so a log has to keep up with a screen that changes under it: a
+    line appended, a line redrawn in place, or the whole screen cleared.
+    """
+
+    def log_while_running(self, command, settle, args=None):
+        """Start logging COMMAND, wait `settle` seconds, return the log so far."""
+        block = open_block(command, keep_open=True, settle=0.5)
+        proc, tmp = start_process(block, args)
+        try:
+            path = newest_log(tmp)
+            time.sleep(settle)
+            return read(path)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+            close_block(block)
+
+    def test_a_redrawn_line_is_logged_as_it_now_stands(self):
+        # A clock or a progress bar redraws one line at a fixed position, so the
+        # screen's length never grows. The frames before the current one are
+        # gone from the screen and from the scrollback alike: the server holds
+        # only what is rendered, so no logger can recover them. What it can do
+        # is keep the log agreeing with the screen, instead of freezing on the
+        # first frame a byte cursor happened to stop after.
+        block = open_block(
+            ["sh", "-c",
+             "i=0; while true; do i=$((i+1)); "
+             "printf '\\033[Hclock-%04d\\n' $i; sleep 1; done"],
+            keep_open=True, settle=0.5)
+        proc, tmp = start_process(block)
+        try:
+            path = newest_log(tmp)
+            time.sleep(6)
+            log = read(path)
+            shown = re.findall(r"clock-(\d{4})", screen(block))
+            self.assertTrue(shown, "the terminal showed no frame at all")
+            logged = re.findall(r"clock-(\d{4})", log)
+            self.assertTrue(logged, "an in-place redraw was never logged at all")
+            # The log must show the frame the terminal is showing, not one it
+            # stopped tracking seconds ago.
+            self.assertEqual(logged[-1], shown[-1],
+                             f"the log shows {logged[-1]} while the terminal "
+                             f"shows {shown[-1]}")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+            close_block(block)
+
+    def test_output_after_a_clear_is_still_appended(self):
+        # `clear` empties the screen, so the buffer the cursor points into is
+        # shorter than the log. Content written afterwards has to reach the log
+        # anyway; the logger resets its cursor and re-appends from the top.
+        log = self.log_while_running(
+            ["sh", "-c", "printf 'before-clear\\n'; sleep 2; "
+             "printf '\\033[2J\\033[3J'; printf 'after-clear\\n'; sleep 30"],
+            settle=5)
+        self.assertIn("after-clear", log, "output after a clear never reached the log")
+
+    def test_primary_output_survives_a_full_screen_program(self):
+        # A full-screen program draws on the alternate screen, which replaces
+        # the primary screen's content while it is up. The program's own output
+        # is skipped, as Terminator's Logger skips it, but the shell's output is
+        # still owed to the log: it was displayed before the program started.
+        block = open_block(
+            ["sh", "-c",
+             "printf 'phase-one\\n'; sleep 2; "
+             "printf '\\033[?1049h'; printf 'in-the-tui\\n'; sleep 2; "
+             "printf '\\033[?1049l'; printf 'phase-three\\n'; sleep 30"],
+            keep_open=True, settle=6)
+        try:
+            result, _ = capture(block)
+            log = read(result["path"])
+            self.assertIn("phase-one", log,
+                          "the primary screen's output was lost to the alt screen")
+            self.assertIn("phase-three", log)
+            self.assertNotIn("in-the-tui", log,
+                             "the full-screen program's output was logged anyway")
+        finally:
+            close_block(block)
+
+    def test_a_cleared_screen_is_said_to_have_lost_content(self):
+        # A program that clears the screen on its way in and out destroys the
+        # primary screen's content: it is gone from the screen and from the
+        # scrollback alike, so no logger can write it. The log has to say so
+        # rather than end as though the record were complete. Only `start` sees
+        # the transition, so it is the command that has to report it.
+        block = open_block(
+            ["sh", "-c",
+             "printf 'phase-one\\n'; sleep 6; "
+             "printf '\\033[?1049h\\033[2J\\033[H'; printf 'in-the-tui\\n'; "
+             "sleep 6; "
+             "printf '\\033[?1049l\\033[2J\\033[H'; printf 'phase-three\\n'; sleep 30"],
+            keep_open=True, settle=0.5)
+        proc, tmp = start_process(block)
+        try:
+            path = newest_log(tmp)
+            # Wait on what the log holds, not on a fixed sleep: the phases above
+            # are wall-clock, and a loaded server drifts against them. Each phase
+            # is long enough for the logger's half-second poll to see it.
+            reached = wait_for(lambda: "phase-three" in read(path), timeout=30)
+            self.assertTrue(reached, "the log never reached the last phase")
+            log = read(path)
+            self.assertNotIn("in-the-tui", log,
+                             "the full-screen program's output was logged")
+            self.assertIn("missing", log,
+                          "the log lost content to the full-screen program "
+                          "without saying so")
+            self.assertIn("phase-one", log)
+            self.assertIn("phase-three", log)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+            close_block(block)
+
+    def test_a_changing_line_does_not_repeat_the_ones_below_it(self):
+        # A status line above output: the status changes every poll, the output
+        # below it does not. Writing everything after the first change would put
+        # that output in the log once per poll for as long as the terminal ran.
+        block = open_block(
+            ["sh", "-c",
+             "i=0; while true; do i=$((i+1)); "
+             "printf '\\033[Hstatus-%03d\\n' $i; printf 'footer\\n'; sleep 1; done"],
+            keep_open=True, settle=0.5)
+        proc, tmp = start_process(block)
+        try:
+            time.sleep(6)
+            log = read(newest_log(tmp))
+            self.assertEqual(log.count("footer"), 1,
+                             f"the line below a changing one was written "
+                             f"{log.count('footer')} times")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+            close_block(block)
+
+    def test_a_closed_terminal_ends_its_log(self):
+        # The terminal is gone, so its screen cannot be read again and its tail
+        # is gone with it. The log has to end there rather than stay open for a
+        # block that no longer exists.
+        block = open_block(["sh", "-c", "printf 'gone-soon\\n'; sleep 60"],
+                           keep_open=True)
+        proc, tmp = start_process(block)
+        try:
+            path = newest_log(tmp)
+            # The logger polls twice a second, so let it capture the screen once
+            # before the terminal goes: what was displayed has to be in the log
+            # even though the screen cannot be read after this.
+            wait_for(lambda: "gone-soon" in read(path), timeout=8)
+            close_block(block)
+            ended = wait_for(lambda: "log ended" in read(path), timeout=8)
+            body = read(path)
+            self.assertIn("gone-soon", body,
+                          "the terminal's output was lost when it closed")
+            self.assertTrue(ended, "closing the terminal never ended its log")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_stopped_log_says_so(self):
+        # The end marker carries why the log ended, so a reader can tell a stop
+        # from a program exiting. Without a reason it reads `log ended ()`.
+        block = open_block(["sh", "-c", "printf 'stopped-log\\n'; sleep 60"],
+                           keep_open=True)
+        proc, tmp = start_process(block)
+        try:
+            path = newest_log(tmp)
+            run_command("stop", {"block": block, "dir": tmp})
+            ended = wait_for(lambda: "log ended" in read(path), timeout=8)
+            body = read(path)
+            self.assertTrue(ended, "stop did not close the log")
+            self.assertNotIn("log ended  ()", body,
+                             "the log ended without saying why")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+            close_block(block)
+
+
+class WatchTest(unittest.TestCase):
+    """`watch` logs every terminal in the session, each to its own file."""
+
+    def run_watch(self, tmp, extra=None):
+        """Run `watch` into TMP for three seconds; return the process."""
+        payload = dict(extra or {})
+        payload["command"] = "watch"
+        payload["dir"] = tmp
+        return subprocess.Popen(
+            ["rex", "do", SCRIPT, "--args", json.dumps(payload)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def test_a_terminal_opening_later_is_logged(self):
+        # Terminator's Logger is simply on: a terminal that opens after the
+        # logger started is picked up too. Its output has to reach a log.
+        tmp = tempfile.mkdtemp(prefix="rex-logger-watch-")
+        proc = self.run_watch(tmp)
+        try:
+            block = open_block(["sh", "-c", "printf 'late-term\\n'; sleep 30"],
+                               keep_open=True)
+            try:
+                time.sleep(3)
+                bodies = [read(os.path.join(tmp, name))
+                          for name in os.listdir(tmp) if name.endswith(".log")]
+                self.assertTrue(
+                    any("late-term" in body for body in bodies),
+                    "a terminal opened after `watch` started was never logged")
+            finally:
+                close_block(block)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_closed_terminal_loses_nothing_and_ends_its_log(self):
+        # `format` fails with not_found once the block is gone, so the tail has
+        # to be taken on the way out or the log ends a poll short.
+        tmp = tempfile.mkdtemp(prefix="rex-logger-watch-")
+        block = open_block(["sh", "-c", "printf 'closing-term\\n'; sleep 60"],
+                           keep_open=True)
+        proc = self.run_watch(tmp)
+        try:
+            time.sleep(2)
+            path = self.log_for(tmp, block)
+            self.assertIsNotNone(path, f"`watch` opened no log for {block}")
+            close_block(block)
+            ended = wait_for(lambda: "log ended" in read(path), timeout=10)
+            body = read(path)
+            self.assertIn("closing-term", body,
+                          "the terminal's output was lost when it closed")
+            self.assertTrue(ended, "closing the terminal never ended its log")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @staticmethod
+    def log_for(directory, block_id):
+        """The log in DIRECTORY that names BLOCK_ID, or None."""
+        for name in sorted(os.listdir(directory)):
+            if not name.endswith(".log"):
+                continue
+            if block_id in read(os.path.join(directory, name)):
+                return os.path.join(directory, name)
+        return None
+
+    def test_output_flag_is_refused_or_gives_each_terminal_its_own_file(self):
+        # `watch`'s argument schema does not declare `output`, but the code path
+        # it calls honours it: every terminal opens the same file with "w", so
+        # each new terminal truncates the logs of the ones before it. Either
+        # refuse the flag, or give each terminal its own file.
+        tmp = tempfile.mkdtemp(prefix="rex-logger-watch-")
+        shared = os.path.join(tmp, "shared.log")
+        blocks = [open_block(["sh", "-c", f"printf 'w{n}\\n'; sleep 30"],
+                             keep_open=True) for n in (1, 2)]
+        proc = self.run_watch(tmp, {"output": shared})
+        try:
+            time.sleep(3)
+            if proc.poll() is not None:
+                return  # refused the flag; that is an acceptable answer
+            if not os.path.exists(shared):
+                self.fail("watch accepted -o and wrote no log at all")
+            self.assertEqual(read(shared).count("log started"), 1,
+                             "watch pointed every terminal at one truncated file")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+            for block in blocks:
+                close_block(block)
+
+
 class LogLocationTest(unittest.TestCase):
     """Where the log goes, and what it is called."""
 
@@ -333,6 +667,58 @@ class LogPathPlantingTest(unittest.TestCase):
             finally:
                 close_block(block)
 
+    def candidate_names(self, directory):
+        """The names the logger could pick in DIRECTORY this second."""
+        now = datetime.datetime.now()
+        return [f"rex-{t.strftime('%Y%m%d-%H%M%S')}.log"
+                for t in (now, now + datetime.timedelta(seconds=1))]
+
+    def test_planted_symlink_is_not_written_through(self):
+        # The name is predictable, so a symlink can be sitting at it. Writing
+        # through the link destroys whatever the operator pointed it at; the
+        # logger has to pick the next free name instead.
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as handle:
+                handle.write("IMPORTANT")
+            for name in self.candidate_names(tmp):
+                os.symlink(victim, os.path.join(tmp, name))
+            block = open_block(["sh", "-c", "printf 'x\\n'; sleep 30"], keep_open=True)
+            try:
+                result, _ = capture(block, {"dir": tmp})
+                self.assertFalse(
+                    os.path.islink(result["path"]),
+                    "the logger wrote through a planted symlink")
+                with open(victim, encoding="utf-8") as handle:
+                    self.assertEqual(handle.read(), "IMPORTANT",
+                                     "a planted symlink's target was clobbered")
+            finally:
+                close_block(block)
+
+
+class StopTest(unittest.TestCase):
+    """Terminator's Logger has Start Logger and Stop Logger; this has to stop."""
+
+    def test_stop_ends_the_log_that_start_opened(self):
+        # `start` keeps a log open for as long as the terminal runs, and there
+        # is no other way to close it: the program has to exit on its own. With
+        # a long-lived terminal the operator needs the menu item to work.
+        block = open_block(["sh", "-c", "printf 'stop-me\\n'; sleep 60"],
+                           keep_open=True)
+        proc, tmp = start_process(block)
+        try:
+            path = newest_log(tmp)
+            run_command("stop", {"block": block, "dir": tmp})
+            ended = wait_for(lambda: "log ended" in read(path), timeout=6)
+            self.assertTrue(ended, "stop did not close the log `start` opened")
+            self.assertIn("stop-me", read(path),
+                          "the tail was not captured when the log closed")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
+            close_block(block)
+
 
 class WrapperTest(unittest.TestCase):
     """The shell front end passes its arguments through to the script."""
@@ -346,6 +732,16 @@ class WrapperTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr.decode())
             self.assertTrue(os.path.exists(path))
+
+    def test_alt_screen_flag_reaches_the_script(self):
+        # The script takes alt_screen; the README documents --alt-screen. The
+        # front end has to accept it, or the documented flag is unreachable.
+        proc = subprocess.run(
+            [WRAPPER, "capture", "--alt-screen", "-o", "/dev/null"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        )
+        self.assertNotIn(b"unknown option", proc.stderr,
+                         "the front end refuses --alt-screen")
 
     def test_unknown_option_is_refused(self):
         proc = subprocess.run(

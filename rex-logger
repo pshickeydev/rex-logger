@@ -64,6 +64,8 @@ while [ $# -gt 0 ]; do
   case $1 in
     -o|--output) put output "$2"; shift 2 ;;
     --dir)       put dir "$2";    shift 2 ;;
+    # A boolean: the script's schema takes true or false, so the flag sets it.
+    --alt-screen) args="${args:+$args,}\"alt_screen\":true"; shift ;;
     *)           echo "rex-logger: unknown option $1" >&2; exit 2 ;;
   esac
 done
