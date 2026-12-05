@@ -76,7 +76,10 @@ The same commands are exposed twice: as `rex.action`s when the file is
 CLI when `rex do` runs it. Both go through `dispatch`, so they cannot drift.
 `start` and `watch` cannot record inside an action - the action's context has
 no event handlers and its timers never fire - so they spawn a detached
-background script that records in full script context.
+background script that records in full script context. A terminal holds one
+recording: `start` refuses a block that is already being logged, and `stop`
+closes every recording of it. The guard checks the recorder's pid, so a marker
+left by a crash or a kill is stale and never blocks a new `start`.
 
 ## Rex APIs this depends on
 

@@ -995,10 +995,16 @@ class ActionTest(unittest.TestCase):
     def test_watch_action_spawns_a_recorder(self):
         # `watch` has the same problem as `start`: it polls with a timer,
         # which never fires in the action's context.
+        #
+        # `watch` logs every terminal in the session, one file each, so the
+        # test's own block is not necessarily the only log and the first one
+        # sorted is not necessarily its. Every log is searched for the marker,
+        # as WatchTest does, rather than assuming one.
         with tempfile.TemporaryDirectory() as tmp:
             block = open_block(
                 ["sh", "-c", "printf 'watch-output\\n'; sleep 8"],
                 keep_open=True, settle=0.5)
+            pid = None
             try:
                 out = run_lua(f'''
                 package.path = "{HERE}/?.lua;"
@@ -1012,12 +1018,110 @@ class ActionTest(unittest.TestCase):
                                 f"the action did not start: {result}")
                 self.assertIn("pid", result,
                               "the action returned no recorder pid")
+                pid = result["pid"]
 
-                path = newest_log(tmp)
-                reached = wait_for(lambda: "watch-output" in read(path),
-                                   timeout=10)
+                def any_log_has_marker():
+                    for name in os.listdir(tmp):
+                        if name.endswith(".log"):
+                            if "watch-output" in read(os.path.join(tmp, name)):
+                                return True
+                    return False
+
+                reached = wait_for(any_log_has_marker, timeout=10)
                 self.assertTrue(reached,
                                 "the spawned watcher never captured the output")
+            finally:
+                if pid is not None:
+                    self.reap(pid)
+                close_block(block)
+
+    def test_start_twice_is_refused(self):
+        # One recording per terminal: a second `start` for a block already
+        # being logged must be refused, not spawn a second recorder for the
+        # same screen. Without this guard every keypress added another
+        # recorder, and `stop` closed only one of them.
+        with tempfile.TemporaryDirectory() as tmp:
+            block = open_block(
+                ["sh", "-c", "printf 'guard-output\\n'; sleep 8"],
+                keep_open=True, settle=0.5)
+            pid = None
+            try:
+                first = run_lua(f'''
+                package.path = "{HERE}/?.lua;"
+                require("logger")
+                local r = rex.invoke("logger_start", {{
+                  block = "{block}", dir = "{tmp}",
+                }})
+                print(rex.json.encode(r or {{ refused = true }}))
+                ''').strip()
+                first = json.loads(first.splitlines()[-1])
+                self.assertTrue(first.get("started"),
+                                f"the first start did not start: {first}")
+                pid = first["pid"]
+
+                # Wait for the recorder to announce itself, so the guard can
+                # see it, then start again WHILE it is still alive. The guard
+                # checks the recorder's pid, so a reaped recorder would look
+                # stale and the second start would wrongly succeed.
+                newest_log(tmp)
+
+                second = run_lua(f'''
+                package.path = "{HERE}/?.lua;"
+                require("logger")
+                local r = rex.invoke("logger_start", {{
+                  block = "{block}", dir = "{tmp}",
+                }})
+                print(rex.json.encode(r or {{ refused = true }}))
+                ''').strip()
+                second = json.loads(second.splitlines()[-1])
+                self.assertNotIn("started", second,
+                                 f"the second start was not refused: {second}")
+
+                # Exactly one recorder for the block, not two.
+                logs = [f for f in os.listdir(tmp) if f.endswith(".log")]
+                self.assertEqual(len(logs), 1,
+                                 f"expected one log, got {len(logs)}: {logs}")
+            finally:
+                if pid is not None:
+                    self.reap(pid)
+                close_block(block)
+
+    def test_stale_marker_does_not_block_start(self):
+        # A recorder that crashed or was killed leaves its `.recording` marker
+        # behind. The guard checks the marker's pid, so a dead recorder's
+        # marker is stale and must not block a new start: otherwise one crash
+        # would disable logging for that terminal for good, and `stop` could
+        # not clear it because no recorder is left to read the stop file.
+        with tempfile.TemporaryDirectory() as tmp:
+            block = open_block(
+                ["sh", "-c", "printf 'stale-output\\n'; sleep 8"],
+                keep_open=True, settle=0.5)
+            try:
+                # Plant a marker naming a pid that does not exist.
+                marker = os.path.join(tmp, "rex-stale.log.recording")
+                with open(marker, "w", encoding="utf-8") as handle:
+                    handle.write(block + "\n999999999\n")
+
+                out = run_lua(f'''
+                package.path = "{HERE}/?.lua;"
+                require("logger")
+                local r = rex.invoke("logger_start", {{
+                  block = "{block}", dir = "{tmp}",
+                }})
+                print(rex.json.encode(r or {{ refused = true }}))
+                ''').strip()
+                result = json.loads(out.splitlines()[-1])
+                self.assertTrue(result.get("started"),
+                                f"a stale marker blocked the start: {result}")
+
+                # The stale marker is withdrawn and the new recorder writes.
+                self.assertFalse(os.path.exists(marker),
+                                 "the stale marker was not withdrawn")
+                path = newest_log(tmp)
+                reached = wait_for(lambda: "stale-output" in read(path),
+                                   timeout=10)
+                self.assertTrue(reached,
+                                "the new recorder never captured the output")
                 self.reap(result["pid"])
             finally:
                 close_block(block)

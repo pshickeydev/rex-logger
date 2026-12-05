@@ -191,11 +191,34 @@ local function sidecar(path, suffix)
   return (dir or ".") .. "/" .. (name or path) .. suffix
 end
 
--- Announce that PATH is being recorded for BLOCK, so `stop` can find it.
+-- This process's pid. Rex has no getpid, and the marker needs the recorder's
+-- real pid so a dead one can be told from a live one. /proc/self is the fast
+-- path on Linux; where it does not exist (macOS, the BSDs) a shell's $PPID is
+-- the `rex do` process that spawned it, which is this recorder.
+local function self_pid()
+  local file = io.open("/proc/self/stat", "r")
+  if file ~= nil then
+    local line = file:read("*l")
+    file:close()
+    local pid = line and line:match("^(%d+)")
+    if pid ~= nil then return pid end
+  end
+  local result = rex.exec({ "sh", "-c", "echo $PPID" })
+  if result ~= nil and result.ok then
+    local pid = result.stdout:match("^(%d+)")
+    if pid ~= nil then return pid end
+  end
+  return "0"
+end
+
+-- Announce that PATH is being recorded for BLOCK, so `stop` can find it and
+-- the guard can tell a live recording from a stale one. The recorder's pid is
+-- written on the second line: a marker whose pid is gone is a crash or a
+-- kill, not a recording, and must not block a new one.
 local function mark_recording(path, block_id)
   local marker = io.open(sidecar(path, RECORDING), "w")
   if marker == nil then return end
-  marker:write(block_id or "", "\n")
+  marker:write((block_id or "") .. "\n" .. self_pid() .. "\n")
   marker:close()
 end
 
@@ -205,14 +228,26 @@ local function unmark_recording(path)
   os.remove(sidecar(path, STOP))
 end
 
--- The log being recorded for BLOCK, or nil when nothing is recording it.
+-- Whether a process with PID is still running. `kill -0` sends no signal, it
+-- only asks: a zero exit means the process exists and we may signal it.
+local function process_alive(pid)
+  local pid_num = tonumber(pid)
+  if pid_num == nil or pid_num <= 0 then return false end
+  local result = rex.exec({ "kill", "-0", tostring(pid_num) })
+  return result ~= nil and result.ok
+end
+
+-- The live recordings of BLOCK: every `.recording` marker for it whose
+-- recorder pid is still running. A marker whose pid is gone is left for the
+-- caller to reap, so a crashed or killed recorder never blocks a new one.
 --
 -- Every recording in the log directories is searched, because `stop` is given a
 -- block and the directory its recording chose is the one thing it cannot be
 -- told. `find` answers the listing: this Lua has no directory API, and going
 -- through `rex.exec` keeps it out of a shell.
-local function recording_for(block_id, dirs)
-  if block_id == nil then return nil end
+local function all_recordings(block_id, dirs)
+  local paths = {}
+  if block_id == nil then return paths end
   for _, dir in ipairs(dirs) do
     local found = rex.exec({
       "find",
@@ -229,12 +264,42 @@ local function recording_for(block_id, dirs)
       ";",
     })
     if found ~= nil and found.ok then
-      -- The marker's own path, with the suffix taken back off.
-      local marker = found.stdout:match("^[^\n]+")
-      if marker ~= nil then return marker:sub(1, -#RECORDING - 1) end
+      -- One line per marker; take each marker's path, suffix taken back off.
+      for marker in found.stdout:gmatch("[^\n]+") do
+        paths[#paths + 1] = marker:sub(1, -#RECORDING - 1)
+      end
     end
   end
-  return nil
+  return paths
+end
+
+-- The pid a marker names, or nil when it names none. The second line is the
+-- recorder's pid; a marker without one predates this and is treated as live
+-- only by the caller's liveness check.
+local function marker_pid(path)
+  local file = io.open(sidecar(path, RECORDING), "r")
+  if file == nil then return nil end
+  file:read("*l") -- the block ID
+  local pid = file:read("*l")
+  file:close()
+  return pid
+end
+
+-- Whether something is already recording BLOCK, so `start` does not spawn a
+-- second recorder for a terminal that is already being logged. A marker whose
+-- recorder has died does not count, and is removed so it cannot block again.
+local function is_recording(block_id, dirs)
+  local live = 0
+  for _, path in ipairs(all_recordings(block_id, dirs)) do
+    local pid = marker_pid(path)
+    if pid ~= nil and process_alive(pid) then
+      live = live + 1
+    else
+      -- Stale: the recorder is gone, so withdraw the marker and its stop file.
+      unmark_recording(path)
+    end
+  end
+  return live > 0
 end
 
 function logger.default_dir()
@@ -624,13 +689,20 @@ end
 -- never fire, so it cannot keep a log open: spawn a detached background
 -- script that records instead, and return once it is on its way.
 function logger.start(ctx, args)
-  if args.block == nil and ctx.block_id == nil then
+  local block_id = args.block or ctx.block_id
+  if block_id == nil then
     return nil, "no block to log; run this from a terminal or pass block="
+  end
+  -- One recording per terminal: a second `start` for a block already being
+  -- logged would spawn another recorder for the same screen, and `stop` would
+  -- close only one of them.
+  if is_recording(block_id, log_dirs(args)) then
+    return nil, ("already logging %s; stop it first"):format(block_id)
   end
   if not logger.is_script then
     local pid, err = spawn_recorder(logger.script_path, "start", args, ctx)
     if pid == nil then return nil, err end
-    return { started = true, pid = pid, block_id = args.block or ctx.block_id }
+    return { started = true, pid = pid, block_id = block_id }
   end
   return record_start(ctx, args)
 end
@@ -664,21 +736,41 @@ end
 -- Stop logging a terminal, the way Terminator's Logger's Stop Logger does.
 --
 -- The recording lives in another script, so this cannot close its file from
--- here. It leaves a stop file beside the log the recording announced, and that
--- recording takes its tail and closes on its next capture.
+-- here. It leaves a stop file beside each log the recording announced, and
+-- those recordings take their tail and close on their next capture. Every
+-- recording of the block is stopped, not just the first, so a stray duplicate
+-- cannot keep writing after a stop. A marker whose recorder has died is
+-- withdrawn rather than signalled, so a crash or a kill does not leave the
+-- terminal unable to start again.
 function logger.stop(ctx, args)
   local block_id = args.block or ctx.block_id
-  local path = recording_for(block_id, log_dirs(args))
-  if path == nil then
+  local paths = all_recordings(block_id, log_dirs(args))
+  if #paths == 0 then
     local who = tostring(block_id or "this terminal")
     return nil, ("nothing is logging %s; start it first"):format(who)
   end
 
-  local marker = io.open(sidecar(path, STOP), "w")
-  if marker == nil then return nil, ("cannot signal a stop to %s"):format(path) end
-  marker:write(block_id or "", "\n")
-  marker:close()
-  return { stopped = true, block_id = block_id, path = path }
+  local stopped
+  for _, path in ipairs(paths) do
+    local pid = marker_pid(path)
+    if pid == nil or not process_alive(pid) then
+      -- The recorder is gone; withdraw the stale marker instead of signalling
+      -- a process that is not there to read the stop file.
+      unmark_recording(path)
+    else
+      local marker = io.open(sidecar(path, STOP), "w")
+      if marker ~= nil then
+        marker:write(block_id or "", "\n")
+        marker:close()
+        stopped = path
+      end
+    end
+  end
+  if stopped == nil then
+    return nil,
+      ("nothing is logging %s; start it first"):format(tostring(block_id or "this terminal"))
+  end
+  return { stopped = true, block_id = block_id, path = stopped }
 end
 
 -- What this session is logging, for a keybind with nowhere to put an answer.

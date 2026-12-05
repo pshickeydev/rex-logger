@@ -101,6 +101,12 @@ palette triggers them: an action cannot keep a log open itself, so it spawns
 the recording in the background and returns at once. The log is written the
 same either way, and *stop* closes it as usual.
 
+One recording per terminal: pressing *start* again for a terminal that is
+already being logged is refused rather than adding a second recorder, and
+*stop* closes every recording of that terminal. A recorder that crashed or was
+killed leaves a marker behind; the guard checks the recorder's process, so a
+dead one is cleared and never blocks a new *start*.
+
 ## Why this is not a wrapper
 
 `ghostty-logger` sits between the pty and Ghostty, so it sees the byte stream
