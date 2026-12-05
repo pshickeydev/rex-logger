@@ -838,8 +838,7 @@ local function record_watch(ctx, args)
   -- only walked the live ones would never revisit its recorder and would leave
   -- its log open for good. The recorders are kept, and the ones whose terminal
   -- has gone are closed here.
-  local timer
-  timer = rex.every(POLL_INTERVAL, function()
+  rex.every(POLL_INTERVAL, function()
     local live = {}
     for _, block_id in ipairs(terminal_blocks()) do
       live[block_id] = true
@@ -869,13 +868,9 @@ local function record_watch(ctx, args)
       pair[1]:close(TERMINAL_CLOSED)
       recorders[pair[2]] = nil
     end
-    -- Nothing left to watch: close out and end the script. Cancelling the
-    -- timer alone would leave it parked on the `rex.on` handler above, which
-    -- cannot be removed, so the process would never exit.
-    if next(recorders) == nil then
-      timer:cancel()
-      return rex.stop(0)
-    end
+    -- Keep polling even with nothing to watch: `watch` is simply on, and a
+    -- terminal that opens later must still be picked up. It ends when the
+    -- session is destroyed or the process is killed, not by itself.
   end)
 
   return { watching = true, session_id = ctx.session_id }

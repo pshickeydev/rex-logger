@@ -107,6 +107,10 @@ already being logged is refused rather than adding a second recorder, and
 killed leaves a marker behind; the guard checks the recorder's process, so a
 dead one is cleared and never blocks a new *start*.
 
+*Watch* is simply on: it keeps polling even when no terminal is being logged,
+so a terminal that opens later is still picked up. It does not end by itself;
+it runs until its process is killed or the session is destroyed.
+
 ## Why this is not a wrapper
 
 `ghostty-logger` sits between the pty and Ghostty, so it sees the byte stream

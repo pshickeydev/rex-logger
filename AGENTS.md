@@ -81,6 +81,10 @@ recording: `start` refuses a block that is already being logged, and `stop`
 closes every recording of it. The guard checks the recorder's pid, so a marker
 left by a crash or a kill is stale and never blocks a new `start`.
 
+`watch` is simply on: it keeps polling with nothing to watch, so a terminal
+that opens later is still picked up, and it ends only when killed or when the
+session is destroyed - it never ends by itself.
+
 ## Rex APIs this depends on
 
 Verified against a live server; re-check with `rex api describe <method>` after
