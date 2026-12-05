@@ -62,6 +62,15 @@ local LOG_SUFFIXES = 100
 -- Recorded in the log itself, so a gap is never silent.
 local MARK = "--- rex-logger: %s ---"
 
+-- The recording a key or the palette starts runs in a detached background
+-- script, not in the action itself: an action has no event handlers and its
+-- timers never fire, so it cannot keep a log open. The action spawns this
+-- instead, and the background script does the recording in full script
+-- context.
+local SPAWN_BINARY = "rex"
+local SPAWN_ARGS_FLAG = "--args"
+local SPAWN_SESSION_FLAG = "-s"
+
 -- The keys the logger binds when it is required. They are bound only when no
 -- other binding already holds the chord; `bind_keys` reports the skipped ones.
 local KEYBINDS = {
@@ -111,6 +120,50 @@ local function exists(path)
   if file == nil then return false end
   file:close()
   return true
+end
+
+-- Spawn a detached background script that records, and return its pid.
+--
+-- A key or the palette runs the action in the configuration file's context,
+-- where `rex.on` is an error and timers never fire, so the action cannot keep
+-- a log open itself. It spawns this script instead, detached so it outlives
+-- the action, and the script records in full script context.
+--
+-- The command goes through `sh -c` with its output sent to /dev/null: a
+-- detached command started straight from an action is killed when the action's
+-- stdout pipe closes, but a shell wrapper keeps it running.
+--
+-- The spawned script is pointed at the action's own session with `-s`, so it
+-- hears the session the key was pressed in, not whichever session the CLI
+-- would pick by default.
+--
+-- `script_path` is this file's own path, read from the chunk header: the
+-- spawned process needs it because it runs with a different working directory.
+local function spawn_recorder(script_path, command, args, ctx)
+  local payload = { command = command }
+  for key, value in pairs(args) do
+    payload[key] = value
+  end
+  if args.block == nil and ctx.block_id ~= nil then payload.block = ctx.block_id end
+
+  -- The JSON is single-quoted for the shell; a single quote inside it is
+  -- written as the close-quote, an escaped quote, and the open-quote again.
+  local json = rex.json.encode(payload):gsub("'", "'\\''")
+  local target = ""
+  if ctx.session_id ~= nil then
+    target = SPAWN_SESSION_FLAG .. " " .. ctx.session_id .. " "
+  end
+  local line = ("%s do %s%s %s '%s' >/dev/null 2>&1"):format(
+    SPAWN_BINARY,
+    target,
+    script_path,
+    SPAWN_ARGS_FLAG,
+    json
+  )
+
+  local handle, err = rex.exec.start({ "sh", "-c", line }, { detach = true })
+  if handle == nil then return nil, err end
+  return handle.pid
 end
 
 -- --------------------------------------------------------------- log location
@@ -496,13 +549,14 @@ end
 
 -- ------------------------------------------------------------------- commands
 
--- Log one terminal until its program exits, capturing as it goes.
+-- Log one terminal until its program exits, capturing as it goes. This is the
+-- recording itself, run in a process that can keep it: a handler and a poll.
 --
 -- That exit is the moment ghostty-logger's session ends, so it is the moment
 -- this log ends: the tail is captured, the file is closed, and the script is
 -- done. Until then the script stays alive on a handler and a poll, because a
 -- script with neither exits as soon as it reaches its last line.
-function logger.start(ctx, args)
+local function record_start(ctx, args)
   local block_id = args.block or ctx.block_id
   if block_id == nil then
     return nil, "no block to log; run this from a terminal or pass block="
@@ -564,6 +618,23 @@ function logger.start(ctx, args)
   return { path = log.path, block_id = block_id, label = label }
 end
 
+-- The action and the CLI both reach `start` through here. Run as a script
+-- (`rex do`), the recording happens in this process. Run as an action - a key
+-- or the palette - the action's context has no event handlers and its timers
+-- never fire, so it cannot keep a log open: spawn a detached background
+-- script that records instead, and return once it is on its way.
+function logger.start(ctx, args)
+  if args.block == nil and ctx.block_id == nil then
+    return nil, "no block to log; run this from a terminal or pass block="
+  end
+  if not logger.is_script then
+    local pid, err = spawn_recorder(logger.script_path, "start", args, ctx)
+    if pid == nil then return nil, err end
+    return { started = true, pid = pid, block_id = args.block or ctx.block_id }
+  end
+  return record_start(ctx, args)
+end
+
 -- Log one terminal and stop, without waiting for its program to exit. This is
 -- the CLI's shape: capture what is on the screen now, close the log, and let
 -- `rex do` return, rather than staying alive holding a handler open.
@@ -620,9 +691,10 @@ function logger.status(ctx, args)
 end
 
 -- Log every terminal in the session, for as long as the script runs. This is
--- Terminator's Logger simply being on: no command to run, no session to start
--- inside, and a terminal that opens later is picked up as well.
-function logger.watch(ctx, args)
+-- the recording itself, run in a process that can keep it: a handler and a
+-- poll. It is Terminator's Logger simply being on: no command to run, no
+-- session to start inside, and a terminal that opens later is picked up too.
+local function record_watch(ctx, args)
   -- Refused up front, before anything is opened: an explicit -o names one file,
   -- which every terminal would then open with "w" and truncate the logs of the
   -- ones before it. `--dir` is what says where a session's logs go.
@@ -706,6 +778,24 @@ function logger.watch(ctx, args)
   return { watching = true, session_id = ctx.session_id }
 end
 
+-- The action and the CLI both reach `watch` through here, for the same reason
+-- `start` does: an action cannot keep the polling alive, so a detached
+-- background script does the watching instead.
+function logger.watch(ctx, args)
+  -- Refused here too, so the action says so instead of spawning a script
+  -- that would refuse the same thing a moment later.
+  if args.output ~= nil then
+    return nil,
+      "watch logs each terminal to its own file; use --dir, not -o " .. tostring(args.output)
+  end
+  if not logger.is_script then
+    local pid, err = spawn_recorder(logger.script_path, "watch", args, ctx)
+    if pid == nil then return nil, err end
+    return { watching = true, pid = pid, session_id = ctx.session_id }
+  end
+  return record_watch(ctx, args)
+end
+
 -- The commands this file defines, and the arguments each takes. A trailing `?`
 -- marks an argument optional, as an action's `args` does.
 local COMMANDS = {
@@ -768,8 +858,10 @@ end
 -- The command is an argument rather than a positional, because `rex do` reads
 -- every bare word after the script as KEY=VALUE.
 local function main()
-  local ctx = { session_id = rex.session_id, block_id = rex.block_id }
   local args = rex.args or {}
+  -- The session comes from `-s`, which `rex do` resolves before the script
+  -- runs; the recorder is spawned pointed at the session the action ran in.
+  local ctx = { session_id = rex.session_id, block_id = rex.block_id }
 
   local result, err = dispatch(args.command or "watch", ctx, args)
   if result == nil then
@@ -789,6 +881,15 @@ end
 -- level of the chunk: inside a function the frame is always `Lua`.
 local as_script = debug and debug.getinfo and debug.getinfo(1, "S")
 local script = as_script ~= nil and as_script.what == "main"
+
+-- Whether this process can keep a recording: a script run with `rex do` can,
+-- an action running from the configuration file cannot. `start` and `watch`
+-- read this to decide whether to record here or spawn a background script.
+logger.is_script = script
+
+-- This file's own path, so a spawned recorder can be pointed at it. Read from
+-- the chunk header; `require` and `rex do` both fill it in.
+logger.script_path = as_script and as_script.source:match("^@?(.+)$") or nil
 
 if script then
   main()

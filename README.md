@@ -96,6 +96,11 @@ Ctrl rather than Cmd, so the chords work on every platform Rex runs on.
 A chord that is already bound to something else is left alone: the logger skips
 it and says so, rather than taking the key.
 
+*Start* and *watch* run as detached background recorders when a key or the
+palette triggers them: an action cannot keep a log open itself, so it spawns
+the recording in the background and returns at once. The log is written the
+same either way, and *stop* closes it as usual.
+
 ## Why this is not a wrapper
 
 `ghostty-logger` sits between the pty and Ghostty, so it sees the byte stream

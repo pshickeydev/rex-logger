@@ -74,6 +74,9 @@ directly below it:
 The same commands are exposed twice: as `rex.action`s when the file is
 `require`d (so they can be bound to keys and appear in the palette), and as a
 CLI when `rex do` runs it. Both go through `dispatch`, so they cannot drift.
+`start` and `watch` cannot record inside an action - the action's context has
+no event handlers and its timers never fire - so they spawn a detached
+background script that records in full script context.
 
 ## Rex APIs this depends on
 
@@ -96,6 +99,8 @@ a Rex upgrade, because these are the load-bearing facts:
 | A full-screen program that does **not** clear the screen restores the primary screen on the way out; one that does destroys it | The primary screen is retained across the program, and the loss reported when it does not come back |
 | `com.superlogical.terminal.process` reports `last_exit`, without streaming events | A test can wait for a program to end |
 | `rex.on` returns nothing, so a handler cannot be removed; `rex.every` returns a timer with `:cancel()` and `:active()` | `stop` works through a file, not a handle |
+| An action's `run` has no event handlers: `rex.on` is an error there, and timers never fire | `start` and `watch` spawn a detached background script instead of recording in the action |
+| A detached command started straight from an action dies when the action's stdout pipe closes; wrapped in `sh -c` with output redirected it survives | `spawn_recorder` goes through `sh -c ... >/dev/null 2>&1` |
 | Events reach every script in the session, not only the one that raised them | `stop` cannot reach a recording in another process |
 | This is Lua 5.1: no `string.rfind`, no `goto` | Diff and loop shapes have to work without them |
 
@@ -186,6 +191,11 @@ then `rex.exec(argv)`) rather than leaving the file unformatted.
 - The logger never calls `com.superlogical.terminal.clear`: it wipes the
   screen and the scrollback, destroying the very record it is writing.
 - Only terminal output is logged, never keystrokes. Preserve that property.
+- An action's `run` runs in the configuration file's context, where `rex.on`
+  is an error and timers never fire. A command that must outlive the action
+  is spawned with `rex.exec.start(..., { detach = true })` through `sh -c`
+  with its output redirected; started straight from the action it dies when
+  the action's stdout pipe closes.
 
 ## Commits
 

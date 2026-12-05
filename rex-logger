@@ -42,6 +42,7 @@ if [ "${1:-}" = "install" ]; then
     install -Dm644 "$here/init.lua" "$config/init.lua"
   fi
   echo "rex-logger: installed $bin and $config/logger.lua"
+  echo "rex-logger: run 'rex config reload' to make the actions and keys take effect"
   exit 0
 fi
 

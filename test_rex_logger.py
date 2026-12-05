@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -899,6 +900,127 @@ class ConfigTest(unittest.TestCase):
         print(table.concat(names, ","))
         """).strip()
         self.assertEqual(out.splitlines()[-1].strip(), "function,function,function,function,function")
+
+
+class ActionTest(unittest.TestCase):
+    """A key or the palette runs the action in the configuration file's
+    context, where `rex.on` is an error and timers never fire. The action
+    must not try to record there; it spawns a detached background script
+    that records in full script context instead."""
+
+    def reap(self, pid):
+        """Kill the recorder the action spawned, so the suite leaves none.
+
+        The pid is the `sh -c` wrapper's. Its child is the recorder, which
+        Rex re-parents when the wrapper dies, so the children are collected
+        first and signalled directly, then the wrapper itself. SIGTERM first,
+        then SIGKILL for anything still alive."""
+        if pid is None:
+            return
+        children = self._children(pid)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for target in children + [pid]:
+                try:
+                    os.kill(target, sig)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            time.sleep(0.2)
+            if not any(self._alive(t) for t in children + [pid]):
+                return
+
+    @staticmethod
+    def _children(pid):
+        """The direct children of PID, best effort."""
+        try:
+            out = subprocess.run(
+                ["pgrep", "-P", str(pid)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        except subprocess.SubprocessError:
+            return []
+        pids = []
+        for line in out.stdout.decode().splitlines():
+            line = line.strip()
+            if line.isdigit():
+                pids.append(int(line))
+        return pids
+
+    @staticmethod
+    def _alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def test_start_action_spawns_a_recorder(self):
+        # The regression this guards: `logger_start` used to call `rex.on`
+        # directly, which is an error in the action's context, so the key
+        # died with "rex.on: handlers are registered while the script loads".
+        # Now it spawns a detached recorder and returns a pid.
+        with tempfile.TemporaryDirectory() as tmp:
+            block = open_block(
+                ["sh", "-c", "printf 'action-output\\n'; sleep 8"],
+                keep_open=True, settle=0.5)
+            try:
+                # Invoke the action the way a key does: through the action
+                # name, in the configuration file's context.
+                out = run_lua(f'''
+                package.path = "{HERE}/?.lua;"
+                require("logger")
+                local r, err = rex.invoke("logger_start", {{
+                  block = "{block}", dir = "{tmp}",
+                }})
+                if not r then error(err, 0) end
+                print(rex.json.encode(r))
+                ''').strip()
+                result = json.loads(out.splitlines()[-1])
+                self.assertTrue(result.get("started"),
+                                f"the action did not start: {result}")
+                self.assertIn("pid", result,
+                              "the action returned no recorder pid")
+
+                # The spawned recorder writes the log in the background.
+                path = newest_log(tmp)
+                reached = wait_for(lambda: "action-output" in read(path),
+                                   timeout=10)
+                self.assertTrue(reached,
+                                "the spawned recorder never captured the output")
+                self.reap(result["pid"])
+            finally:
+                close_block(block)
+
+    def test_watch_action_spawns_a_recorder(self):
+        # `watch` has the same problem as `start`: it polls with a timer,
+        # which never fires in the action's context.
+        with tempfile.TemporaryDirectory() as tmp:
+            block = open_block(
+                ["sh", "-c", "printf 'watch-output\\n'; sleep 8"],
+                keep_open=True, settle=0.5)
+            try:
+                out = run_lua(f'''
+                package.path = "{HERE}/?.lua;"
+                require("logger")
+                local r, err = rex.invoke("logger_watch", {{ dir = "{tmp}" }})
+                if not r then error(err, 0) end
+                print(rex.json.encode(r))
+                ''').strip()
+                result = json.loads(out.splitlines()[-1])
+                self.assertTrue(result.get("watching"),
+                                f"the action did not start: {result}")
+                self.assertIn("pid", result,
+                              "the action returned no recorder pid")
+
+                path = newest_log(tmp)
+                reached = wait_for(lambda: "watch-output" in read(path),
+                                   timeout=10)
+                self.assertTrue(reached,
+                                "the spawned watcher never captured the output")
+                self.reap(result["pid"])
+            finally:
+                close_block(block)
 
 
 def _field(output, name):
