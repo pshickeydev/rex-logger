@@ -108,8 +108,10 @@ killed leaves a marker behind; the guard checks the recorder's process, so a
 dead one is cleared and never blocks a new *start*.
 
 *Watch* is simply on: it keeps polling even when no terminal is being logged,
-so a terminal that opens later is still picked up. It does not end by itself;
-it runs until its process is killed or the session is destroyed.
+so a terminal that opens later is still picked up. It does not end by itself,
+and *stop* closes only one terminal's log, not the watcher. To end a watch,
+kill its process (`rex-logger watch` prints the pid when started from the
+palette); destroying the session does not stop it.
 
 ## Why this is not a wrapper
 

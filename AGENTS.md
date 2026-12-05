@@ -82,8 +82,10 @@ closes every recording of it. The guard checks the recorder's pid, so a marker
 left by a crash or a kill is stale and never blocks a new `start`.
 
 `watch` is simply on: it keeps polling with nothing to watch, so a terminal
-that opens later is still picked up, and it ends only when killed or when the
-session is destroyed - it never ends by itself.
+that opens later is still picked up. It never ends by itself: `stop` closes one
+terminal's log, not the watcher, and destroying the session does not stop it
+(verified: a `rex do -s` script with a handler lingers). Ending a watch means
+killing its process.
 
 ## Rex APIs this depends on
 
