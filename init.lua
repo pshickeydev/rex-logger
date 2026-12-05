@@ -4,8 +4,9 @@
 --
 --   require("/path/to/rex-logger")
 --
--- This defines five actions, bound below and reachable from the command
--- palette and `rex do`:
+-- This file is installed as Rex's init.lua only when the user has none of
+-- their own. Requiring logger.lua below is all it takes: the actions are
+-- defined and the keys bound by that one require.
 --
 --   logger_start    log the focused terminal until its program exits
 --   logger_capture  log the focused terminal once, then stop
@@ -23,20 +24,7 @@
 local here = debug.getinfo(1, "S").source:match("^@?(.*)[/\\][^/\\]*$")
 package.path = (here or ".") .. "/?.lua;" .. (package.path or "")
 
+-- The keys are bound by `require("logger")` itself, so this file needs only
+-- the require: Ctrl+Shift+L starts, Ctrl+Alt+L stops, Ctrl+Shift+Alt+L
+-- captures. `logger_watch` gets no key; it is run from the palette or CLI.
 local logger = require("logger")
-
--- Start logging the focused terminal. Bound to Cmd+Shift+L, the same chord
--- ghostty-logger's keybind uses, so the two feel alike.
-rex.bind("cmd+shift+l", "logger_start")
-
--- Log the focused terminal once and stop: the shape of `rex capture`, written
--- to a file instead of to stdout.
-rex.bind("cmd+shift+alt+l", "logger_capture")
-
--- Stop logging the focused terminal, the other half of Terminator's Logger's
--- Start/Stop pair. Bound to the same chord with Shift dropped, so stopping is
--- the same reach as starting.
-rex.bind("cmd+alt+l", "logger_stop")
-
--- Log every terminal in the session. No key: this one is started deliberately,
--- from the command palette or `rex do logger_watch`.

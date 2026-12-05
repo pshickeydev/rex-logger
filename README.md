@@ -15,7 +15,7 @@ the rendered screen on the server and serves it through the
 parser to keep in step with the terminal: **the log is the server's own
 rendering of what the operator saw.**
 
-- **Start logging:** `rex-logger`, or the <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>
+- **Start logging:** `rex-logger`, or the <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd>
   keybind, or the *Rex Logger: start* command in the palette.
 - **Stop:** the terminal's program exits, or *Stop* — `rex-logger stop`, or the
   *Rex Logger: stop* command. Either way the log is flushed, closed, and the
@@ -35,13 +35,21 @@ Requires a Rex server and the `rex` CLI. Nothing else.
 
 ```sh
 install -m755 rex-logger ~/.local/bin/rex-logger
-rex-logger install        # copies init.lua and logger.lua, prints the reload command
+rex-logger install        # copies logger.lua, prints the reload command
 rex config reload
 ```
 
-`rex-logger install` writes `logger.lua` and `init.lua` into Rex's configuration
-directory and installs the `rex-logger` command. Set `REX_CONFIG` or
-`REX_LOGGER_BIN` to install somewhere else.
+`rex-logger install` copies `logger.lua` into Rex's configuration directory
+and installs the `rex-logger` command. It never overwrites an existing
+`init.lua`: when there is none it adds one, and when there is one it leaves it
+alone and prints the one line to add to it — `require("logger")`, which defines
+the actions and binds the keys. Set `REX_CONFIG` or `REX_LOGGER_BIN` to install
+somewhere else.
+
+`rex-logger uninstall` removes what install put in place — the command,
+`logger.lua`, and `init.lua` when install created it. An `init.lua` you wrote
+yourself is never touched: if it requires `logger`, uninstall says so and
+leaves the line for you to remove. Then run `rex config reload`.
 
 ## Usage
 
@@ -81,10 +89,12 @@ existing file at that path keeps its current permissions.
 
 ## Keybind
 
-`init.lua` binds <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> to *start*,
-<kbd>Cmd</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *stop*, and
-<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *capture* — the
-same chord `ghostty-logger` uses for its one-keystroke start.
+`init.lua` binds <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>L</kbd> to *start*,
+<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *stop*, and
+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd> to *capture*.
+Ctrl rather than Cmd, so the chords work on every platform Rex runs on.
+A chord that is already bound to something else is left alone: the logger skips
+it and says so, rather than taking the key.
 
 ## Why this is not a wrapper
 

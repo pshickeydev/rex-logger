@@ -11,6 +11,7 @@
 #   rex-logger status                list the session's terminals
 #   rex-logger capture -o build.log  log to a specific file
 #   rex-logger install               install for use as Rex actions and keys
+#   rex-logger uninstall             remove what install put in place
 #
 # Install:
 #   install -m755 rex-logger ~/.local/bin/rex-logger
@@ -20,8 +21,10 @@ set -eu
 # Where this script's siblings live, so a checkout works from anywhere.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
-# Install copies the Lua files where Rex reads its configuration and reloads
-# it, so the actions and keybindings come into use at once.
+# Install never overwrites the user's configuration. It copies logger.lua
+# beside it and installs the command. When there is no init.lua at all it also
+# adds one, so the actions and keys work out of the box; an init.lua that
+# already exists is left alone, and one require of logger.lua is all it needs.
 if [ "${1:-}" = "install" ]; then
   shift
   # REX_CONFIG names the configuration file itself, so it decides the
@@ -30,8 +33,46 @@ if [ "${1:-}" = "install" ]; then
   bin=${REX_LOGGER_BIN:-$HOME/.local/bin/rex-logger}
   install -Dm755 "$0" "$bin"
   install -Dm644 "$here/logger.lua" "$config/logger.lua"
-  install -Dm644 "$here/init.lua" "$config/init.lua"
-  echo "rex-logger: installed $bin and $config/{init,logger}.lua"
+  if [ -e "$config/init.lua" ]; then
+    echo "rex-logger: $config/init.lua exists; left it alone"
+    echo "rex-logger: add these lines to it to get the logger:"
+    echo "rex-logger:   package.path = \"$config/?.lua;\" .. package.path"
+    echo "rex-logger:   require(\"logger\")"
+  else
+    install -Dm644 "$here/init.lua" "$config/init.lua"
+  fi
+  echo "rex-logger: installed $bin and $config/logger.lua"
+  exit 0
+fi
+
+# Uninstall removes exactly what install put in place: the command and
+# logger.lua, and init.lua only when install created it. An init.lua the user
+# wrote is never touched; a stale require of logger.lua in one is reported, not
+# edited, because the require is the user's line to remove.
+if [ "${1:-}" = "uninstall" ]; then
+  shift
+  config=$(dirname "${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}")
+  bin=${REX_LOGGER_BIN:-$HOME/.local/bin/rex-logger}
+  removed=0
+  for path in "$bin" "$config/logger.lua"; do
+    if [ -e "$path" ]; then
+      rm -f "$path"
+      removed=$((removed + 1))
+    fi
+  done
+  if [ -e "$config/init.lua" ]; then
+    if grep -q 'require("logger")' "$config/init.lua"; then
+      # Only install creates init.lua, and it is the only file whose content
+      # this script knows, so a matching file is install's own.
+      if cmp -s "$here/init.lua" "$config/init.lua"; then
+        rm -f "$config/init.lua"
+        removed=$((removed + 1))
+      else
+        echo "rex-logger: $config/init.lua requires logger; remove that line by hand"
+      fi
+    fi
+  fi
+  echo "rex-logger: removed $removed file(s); run 'rex config reload'"
   exit 0
 fi
 

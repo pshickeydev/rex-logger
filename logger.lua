@@ -62,6 +62,15 @@ local LOG_SUFFIXES = 100
 -- Recorded in the log itself, so a gap is never silent.
 local MARK = "--- rex-logger: %s ---"
 
+
+-- The keys the logger binds when it is required. They are bound only when no
+-- other binding already holds the chord; `bind_keys` reports the skipped ones.
+local KEYBINDS = {
+  { "ctrl+shift+l", "logger_start" },
+  { "ctrl+shift+alt+l", "logger_capture" },
+  { "ctrl+alt+l", "logger_stop" },
+}
+
 -- How a log starts and ends, so a reader can tell one from another.
 local STARTED = "log started %s"
 local ENDED = "log ended %s"
@@ -722,6 +731,30 @@ function logger.define_actions()
   end
 end
 
+-- Bind the logger's keys, but only the chords no other binding already holds.
+-- `rex.bindings()` lists every binding in force when the module is required,
+-- so a user's own keys are never taken over; a chord that is taken is skipped
+-- and reported. Returns the chords that were skipped.
+function logger.bind_keys()
+  local taken = {}
+  for _, entry in pairs(rex.bindings()) do
+    if type(entry) == "table" and entry.key ~= nil then
+      taken[entry.key] = true
+    end
+  end
+  local skipped = {}
+  for _, bind in ipairs(KEYBINDS) do
+    local key, action = bind[1], bind[2]
+    if taken[key] then
+      skipped[#skipped + 1] = key
+      rex.log("warn", ("rex-logger: %s is already bound; the key was not taken"):format(key))
+    else
+      rex.bind(key, action)
+    end
+  end
+  return skipped
+end
+
 -- Running this file directly: `rex do logger.lua --args '{"command":"start"}'`.
 -- The command is an argument rather than a positional, because `rex do` reads
 -- every bare word after the script as KEY=VALUE.
@@ -753,5 +786,14 @@ if script then
   return
 end
 
+-- The keys, bound when the module is required, so one require is all a user's
+-- init.lua needs. Ctrl, not Cmd, so they work on every platform. A chord that
+-- is already bound is left to the user and reported.
+local skipped = logger.bind_keys()
+if #skipped > 0 then
+  rex.log("warn", ("rex-logger: keys not bound: %s"):format(table.concat(skipped, ", ")))
+end
+
+-- `logger_watch` gets no key: it is started from the palette or `rex do`.
 logger.define_actions()
 return logger

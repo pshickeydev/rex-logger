@@ -760,6 +760,121 @@ class WrapperTest(unittest.TestCase):
         self.assertIn(b"unknown command", proc.stderr)
 
 
+class InstallTest(unittest.TestCase):
+    """Install adds the logger's files without touching the user's config."""
+
+    def install(self, tmp):
+        config = os.path.join(tmp, "rex")
+        env = dict(os.environ, REX_CONFIG=os.path.join(config, "init.lua"),
+                   REX_LOGGER_BIN=os.path.join(tmp, "bin", "rex-logger"))
+        proc = subprocess.run(
+            [WRAPPER, "install"], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+        return config
+
+    def test_empty_config_gets_init_and_logger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.install(tmp)
+            self.assertTrue(os.path.exists(os.path.join(config, "init.lua")))
+            self.assertTrue(os.path.exists(os.path.join(config, "logger.lua")))
+
+    def test_existing_init_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "rex")
+            os.makedirs(config)
+            init = os.path.join(config, "init.lua")
+            with open(init, "w", encoding="utf-8") as handle:
+                handle.write("-- the user's own config\n")
+            self.install(tmp)
+            with open(init, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "-- the user's own config\n")
+            # The logger's file still lands beside it, so one require is all
+            # the user has to add.
+            self.assertTrue(os.path.exists(os.path.join(config, "logger.lua")))
+
+    def test_require_defines_actions_and_binds_the_keys(self):
+        # Requiring logger.lua is the whole integration: it defines the
+        # actions and binds the keys, with no second file to require.
+        proc = subprocess.run(
+            ["rex", "config", "check", os.path.join(HERE, "init.lua")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+        )
+        out = proc.stdout.decode()
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("actions: 5", out)
+        self.assertEqual(int(_field(out, "bindings")), 3)
+
+    def test_taken_chord_is_not_stolen(self):
+        # A user's own binding on one of the logger's chords must survive:
+        # the logger skips that chord and binds the rest.
+        script = f"""
+        package.path = "{HERE}/?.lua;" .. package.path
+        rex.bind("ctrl+shift+l", "user_own_key")
+        require("logger")
+        for _, v in pairs(rex.bindings()) do
+          if v.key == "ctrl+shift+l" then print(v.action) end
+        end
+        """
+        out = run_lua(script).strip()
+        self.assertEqual(out.splitlines()[-1].strip(), "user_own_key")
+
+    def test_free_chords_are_bound(self):
+        # With no conflict, all three chords are bound to the logger's actions.
+        script = f"""
+        package.path = "{HERE}/?.lua;" .. package.path
+        require("logger")
+        local actions = {{}}
+        for _, v in pairs(rex.bindings()) do actions[v.key] = v.action end
+        print(table.concat({{actions["ctrl+shift+l"], actions["ctrl+alt+l"], actions["ctrl+alt+shift+l"]}}, " "))
+        """
+        out = run_lua(script).strip()
+        self.assertEqual(out.splitlines()[-1].strip(),
+                         "logger_start logger_stop logger_capture")
+
+    def test_uninstall_removes_what_install_put_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.install(tmp)
+            binpath = os.path.join(tmp, "bin", "rex-logger")
+            self.assertTrue(os.path.exists(binpath))
+            proc = subprocess.run(
+                [WRAPPER, "uninstall"],
+                env=dict(os.environ,
+                         REX_CONFIG=os.path.join(config, "init.lua"),
+                         REX_LOGGER_BIN=binpath),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+            self.assertFalse(os.path.exists(binpath))
+            self.assertFalse(os.path.exists(os.path.join(config, "logger.lua")))
+            # init.lua was created by install, so uninstall removes it too.
+            self.assertFalse(os.path.exists(os.path.join(config, "init.lua")))
+
+    def test_uninstall_leaves_the_users_init_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "rex")
+            os.makedirs(config)
+            init = os.path.join(config, "init.lua")
+            with open(init, "w", encoding="utf-8") as handle:
+                handle.write('package.path = "%s/?.lua;" .. package.path\n'
+                             'require("logger")\n' % HERE)
+            binpath = os.path.join(tmp, "bin", "rex-logger")
+            env = dict(os.environ, REX_CONFIG=init, REX_LOGGER_BIN=binpath)
+            subprocess.run([WRAPPER, "install"], env=env,
+                           stdout=subprocess.DEVNULL, timeout=60)
+            proc = subprocess.run(
+                [WRAPPER, "uninstall"], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode())
+            self.assertFalse(os.path.exists(binpath))
+            self.assertFalse(os.path.exists(os.path.join(config, "logger.lua")))
+            # The user's own init.lua survives, with its require left in it.
+            with open(init, encoding="utf-8") as handle:
+                self.assertIn('require("logger")', handle.read())
+
+
 class ConfigTest(unittest.TestCase):
     """init.lua loads, and defines the actions and bindings it promises."""
 

@@ -30,6 +30,9 @@ rex do logger.lua --args '{"command":"capture","dir":"/tmp/logs"}'
 ./rex-logger install
 rex config reload
 
+# Remove what install put in place
+./rex-logger uninstall
+
 # Check the configuration file without loading it
 rex config check ./init.lua
 ```
@@ -41,7 +44,7 @@ dependency toolchain without being asked.
 
 ```text
 logger.lua          The module and the CLI (see layers below)
-init.lua            Rex configuration: requires logger.lua, binds keys
+init.lua            Rex configuration: requires logger.lua, which binds the keys
 rex-logger          Shell front end; also `rex-logger install`
 test_rex_logger.py  unittest suite, stdlib only, drives a real Rex server
 README.md           User-facing docs (keep in sync, see Docs below)
