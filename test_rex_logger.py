@@ -181,7 +181,12 @@ class CaptureTest(unittest.TestCase):
     def log_for(self, command, args=None, settle=1.0):
         block = open_block(command, keep_open=True, settle=settle)
         try:
-            result, _ = capture(block, args)
+            # Write into the class's own directory, not the real log directory:
+            # otherwise every run dumps a log (and a 20k-line one) into
+            # ~/.local/state/rex-logger/logs.
+            payload = dict(args or {})
+            payload["dir"] = self.tmp
+            result, _ = capture(block, payload)
             return read(result["path"])
         finally:
             close_block(block)
@@ -214,7 +219,7 @@ class CaptureTest(unittest.TestCase):
     def test_log_names_the_block_it_came_from(self):
         block = open_block(["sh", "-c", "printf 'x\\n'; sleep 30"], keep_open=True)
         try:
-            result, _ = capture(block)
+            result, _ = capture(block, {"dir": self.tmp})
             self.assertIn(result["block_id"], read(result["path"]))
         finally:
             close_block(block)
@@ -360,22 +365,23 @@ class StartContentTest(unittest.TestCase):
         # the primary screen's content while it is up. The program's own output
         # is skipped, as Terminator's Logger skips it, but the shell's output is
         # still owed to the log: it was displayed before the program started.
-        block = open_block(
-            ["sh", "-c",
-             "printf 'phase-one\\n'; sleep 2; "
-             "printf '\\033[?1049h'; printf 'in-the-tui\\n'; sleep 2; "
-             "printf '\\033[?1049l'; printf 'phase-three\\n'; sleep 30"],
-            keep_open=True, settle=6)
-        try:
-            result, _ = capture(block)
-            log = read(result["path"])
-            self.assertIn("phase-one", log,
-                          "the primary screen's output was lost to the alt screen")
-            self.assertIn("phase-three", log)
-            self.assertNotIn("in-the-tui", log,
-                             "the full-screen program's output was logged anyway")
-        finally:
-            close_block(block)
+        with tempfile.TemporaryDirectory() as tmp:
+            block = open_block(
+                ["sh", "-c",
+                 "printf 'phase-one\\n'; sleep 2; "
+                 "printf '\\033[?1049h'; printf 'in-the-tui\\n'; sleep 2; "
+                 "printf '\\033[?1049l'; printf 'phase-three\\n'; sleep 30"],
+                keep_open=True, settle=6)
+            try:
+                result, _ = capture(block, {"dir": tmp})
+                log = read(result["path"])
+                self.assertIn("phase-one", log,
+                              "the primary screen's output was lost to the alt screen")
+                self.assertIn("phase-three", log)
+                self.assertNotIn("in-the-tui", log,
+                                 "the full-screen program's output was logged anyway")
+            finally:
+                close_block(block)
 
     def test_a_cleared_screen_is_said_to_have_lost_content(self):
         # A program that clears the screen on its way in and out destroys the

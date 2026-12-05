@@ -635,12 +635,25 @@ local function record_start(ctx, args)
   rec:write(STARTED, stamp())
   rec:write(note("block %s%s", block_id, label and (" (" .. label .. ")") or ""))
 
-  -- The program has already exited when this arrives, so its output is on the
-  -- screen and the tail is taken now. A timer here would not run: the script
-  -- is finished with as soon as the handler returns.
+  -- `timer` is declared before `finish` and the closures below, not by them:
+  -- inside its own initializer the name is not in scope yet, and a function
+  -- defined before a `local` captures a different name, so `finish` must see
+  -- this one to cancel it.
+  local timer
+
+  -- Close the log and end the script. Without `rex.stop` the recorder would
+  -- stay in `ps` forever: `rex.on` handlers cannot be removed, so a script
+  -- with one never exits on its own, and every `start` would pile up.
+  local function finish(reason)
+    if rec.done then return end
+    rec:close(reason)
+    if timer ~= nil then timer:cancel() end
+    rex.stop(0)
+  end
+
   rex.on("terminal.child_exited", function(c, ev)
-    if c.block_id ~= block_id or rec.done then return end
-    rec:close(("exited %s"):format(tostring(ev.exit_code)))
+    if c.block_id ~= block_id then return end
+    finish(("exited %s"):format(tostring(ev.exit_code)))
   end)
 
   mark_recording(log.path, block_id)
@@ -650,18 +663,11 @@ local function record_start(ctx, args)
   local EXIT_GRACE = 3
   local gone_at
 
-  -- `timer` is declared before the closure, not by it: inside its own
-  -- initializer the name is not in scope yet, so a self-referencing guard would
-  -- read nil and never cancel.
-  local timer
   timer = rex.every(POLL_INTERVAL, function()
     -- `stop` runs in another script, so it closes the log through a file the
     -- poll can see. Without this the log stays open until the program exits.
-    if rec.done then return timer:cancel() end
-    if rec:stop_requested() then
-      rec:close(STOPPED)
-      return timer:cancel()
-    end
+    if rec.done then return end
+    if rec:stop_requested() then return finish(STOPPED) end
 
     local ok, gone = pcall(rec.capture, rec, false)
     if not ok then
@@ -674,8 +680,7 @@ local function record_start(ctx, args)
       gone_at = gone_at or os.time()
       local reason = last_reason(block_id)
       if reason ~= nil or os.time() - gone_at >= EXIT_GRACE then
-        rec:close(reason or TERMINAL_CLOSED)
-        timer:cancel()
+        finish(reason or TERMINAL_CLOSED)
       end
     end
   end)
