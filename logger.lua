@@ -869,7 +869,13 @@ local function record_watch(ctx, args)
       pair[1]:close(TERMINAL_CLOSED)
       recorders[pair[2]] = nil
     end
-    if next(recorders) == nil then return timer:cancel() end
+    -- Nothing left to watch: close out and end the script. Cancelling the
+    -- timer alone would leave it parked on the `rex.on` handler above, which
+    -- cannot be removed, so the process would never exit.
+    if next(recorders) == nil then
+      timer:cancel()
+      return rex.stop(0)
+    end
   end)
 
   return { watching = true, session_id = ctx.session_id }

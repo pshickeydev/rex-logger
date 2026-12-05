@@ -283,7 +283,13 @@ class StartTest(unittest.TestCase):
                     if logs and "log ended" in read(os.path.join(tmp, logs[0])):
                         break
                     time.sleep(0.5)
-                proc.terminate()
+
+                # The recorder must end itself once the log is closed. It
+                # carries a `rex.on` handler that cannot be removed, so without
+                # an explicit stop the process would linger in `ps` forever.
+                exited = wait_for(lambda: proc.poll() is not None, timeout=10)
+                self.assertTrue(exited,
+                                "the recorder did not exit after its log closed")
                 proc.wait(timeout=10)
 
                 logs = [f for f in os.listdir(tmp) if f.endswith(".log")]
